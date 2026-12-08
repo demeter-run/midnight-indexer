@@ -109,10 +109,7 @@ pub struct SPOClient {
     pub slots_per_epoch: u32,
     rpc_client: ReconnectingRpcClient,
     online_client: OnlineClient<PolkadotConfig>,
-    blockfrost: BlockfrostAPI,
-    http: HttpClient,
-    blockfrost_id: SecretString,
-    blockfrost_base_url: String,
+    blockfrost: BlockfrostClient,
 }
 
 // We will try to eliminate the 0x from any hex string out of this function.
@@ -128,12 +125,8 @@ impl SPOClient {
             http_pool,
         } = config;
 
-        if blockfrost_id.expose_secret().is_empty() {
-            return Err(SPOClientError::MissingBlockfrostId);
-        }
-
-        let blockfrost_base_url =
-            resolve_blockfrost_base_url(blockfrost_base_url.as_deref(), &blockfrost_id)?;
+        let blockfrost =
+            BlockfrostClient::new(blockfrost_id, blockfrost_base_url.as_deref(), &http_pool)?;
 
         let retry_policy = ExponentialBackoff::from_millis(10)
             .max_delay(reconnect_max_delay)
@@ -151,34 +144,14 @@ impl SPOClient {
             .await
             .map_err(|error| SPOClientError::UnexpectedResponse(error.to_string()))?;
 
-        // Both Blockfrost clients must target the same base URL, so the crate's own
-        // project-id based URL selection is overridden.
-        let mut blockfrost_settings = BlockFrostSettings::new();
-        blockfrost_settings.base_url = Some(blockfrost_base_url.clone());
-
-        // Keep the user agent Blockfrost has seen from this client since day one.
-        let blockfrost = BlockfrostAPI::new_with_client(
-            blockfrost_id.expose_secret(),
-            blockfrost_settings,
-            tuned_client_builder(&http_pool).user_agent("midnight-spo-indexer/1.0"),
-        )
-        .map_err(|error| SPOClientError::UnexpectedResponse(error.to_string()))?;
-
-        let http = tuned_client_builder(&http_pool)
-            .build()
-            .map_err(|error| SPOClientError::UnexpectedResponse(error.to_string()))?;
-
         let (epoch_duration, slots_per_epoch) = get_epoch_duration(&rpc_client).await?;
 
         Ok(Self {
             rpc_client,
             online_client,
             blockfrost,
-            http,
             epoch_duration,
             slots_per_epoch,
-            blockfrost_id,
-            blockfrost_base_url,
         })
     }
 
@@ -379,7 +352,64 @@ impl SPOClient {
     }
 
     pub async fn get_pool_metadata(&self, pool_id: String) -> Result<PoolMetadata, SPOClientError> {
-        let raw_meta = self.blockfrost.pools_metadata(&pool_id).await?;
+        self.blockfrost.get_pool_metadata(pool_id).await
+    }
+
+    /// Minimal pool stake data from Blockfrost /pools/{pool_id}.
+    pub async fn get_pool_data(&self, pool_id: &str) -> Result<PoolStakeData, SPOClientError> {
+        self.blockfrost.get_pool_data(pool_id).await
+    }
+}
+
+/// The two Blockfrost clients the SPO indexer uses, both bound to one base URL and
+/// sending the project id in the `project_id` header.
+#[derive(Clone)]
+struct BlockfrostClient {
+    api: BlockfrostAPI,
+    http: HttpClient,
+    blockfrost_id: SecretString,
+    base_url: String,
+}
+
+impl BlockfrostClient {
+    fn new(
+        blockfrost_id: SecretString,
+        configured_base_url: Option<&str>,
+        http_pool: &HttpPoolConfig,
+    ) -> Result<Self, SPOClientError> {
+        if blockfrost_id.expose_secret().is_empty() {
+            return Err(SPOClientError::MissingBlockfrostId);
+        }
+
+        let base_url = resolve_blockfrost_base_url(configured_base_url, &blockfrost_id)?;
+
+        // Both clients must target the same base URL, so the crate's own project-id based
+        // URL selection is overridden.
+        let mut settings = BlockFrostSettings::new();
+        settings.base_url = Some(base_url.clone());
+
+        // Keep the user agent Blockfrost has seen from this client since day one.
+        let api = BlockfrostAPI::new_with_client(
+            blockfrost_id.expose_secret(),
+            settings,
+            tuned_client_builder(http_pool).user_agent("midnight-spo-indexer/1.0"),
+        )
+        .map_err(|error| SPOClientError::UnexpectedResponse(error.to_string()))?;
+
+        let http = tuned_client_builder(http_pool)
+            .build()
+            .map_err(|error| SPOClientError::UnexpectedResponse(error.to_string()))?;
+
+        Ok(Self {
+            api,
+            http,
+            blockfrost_id,
+            base_url,
+        })
+    }
+
+    async fn get_pool_metadata(&self, pool_id: String) -> Result<PoolMetadata, SPOClientError> {
+        let raw_meta = self.api.pools_metadata(&pool_id).await?;
         let meta = PoolMetadata {
             pool_id,
             hex_id: remove_hex_prefix(&raw_meta.hex).to_owned(),
@@ -392,9 +422,8 @@ impl SPOClient {
         Ok(meta)
     }
 
-    /// Minimal pool stake data from Blockfrost /pools/{pool_id}.
-    pub async fn get_pool_data(&self, pool_id: &str) -> Result<PoolStakeData, SPOClientError> {
-        let url = format!("{}/pools/{pool_id}", self.blockfrost_base_url);
+    async fn get_pool_data(&self, pool_id: &str) -> Result<PoolStakeData, SPOClientError> {
+        let url = format!("{}/pools/{pool_id}", self.base_url);
         let resp = self
             .http
             .get(&url)
@@ -547,8 +576,14 @@ pub enum SPOClientError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPOClientError, resolve_blockfrost_base_url};
+    use super::{BlockfrostClient, HttpPoolConfig, SPOClientError, resolve_blockfrost_base_url};
     use secrecy::SecretString;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
 
     fn resolve(configured: Option<&str>, id: &str) -> Result<String, SPOClientError> {
         resolve_blockfrost_base_url(configured, &SecretString::from(id))
@@ -586,5 +621,95 @@ mod tests {
                 Err(SPOClientError::InvalidBlockfrostBaseUrl(..))
             ));
         }
+    }
+
+    /// A request seen by [serve]: its request line and its `project_id` header.
+    struct Seen {
+        request_line: String,
+        project_id: Option<String>,
+    }
+
+    /// Serve `bodies` in order, one connection each, reporting every request seen.
+    fn serve(bodies: Vec<&'static str>) -> (String, mpsc::Receiver<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            for body in bodies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut project_id = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("project_id")
+                    {
+                        project_id = Some(value.trim().to_owned());
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+                let request_line = request_line.trim_end().to_owned();
+                sender
+                    .send(Seen {
+                        request_line,
+                        project_id,
+                    })
+                    .unwrap();
+            }
+        });
+
+        (format!("http://{address}/api/v0"), receiver)
+    }
+
+    #[tokio::test]
+    async fn test_blockfrost_client_sends_both_calls_to_configured_url() {
+        const POOL_ID: &str = "0f292fcaa02b8b2f9b3c8f9fd8e0bb21abedb692a6d5058df3ef2735";
+        let metadata = r#"{"pool_id":"pool1x","hex":"0f292fcaa02b8b2f9b3c8f9fd8e0bb21abedb692a6d5058df3ef2735","url":null,"hash":null,"ticker":"TICK","name":"Pool","description":null,"homepage":null}"#;
+        let pool = r#"{"live_stake":"42","active_stake":"41","live_delegators":3}"#;
+        let (base_url, seen) = serve(vec![metadata, pool]);
+
+        // A trailing slash on the configured URL must not double the path separator.
+        let client = BlockfrostClient::new(
+            SecretString::from("mainnetABC"),
+            Some(&format!("{base_url}/")),
+            &HttpPoolConfig::default(),
+        )
+        .unwrap();
+
+        let meta = client.get_pool_metadata(POOL_ID.to_owned()).await.unwrap();
+        assert_eq!(meta.ticker, "TICK");
+        let data = client.get_pool_data(POOL_ID).await.unwrap();
+        assert_eq!(data.live_stake, Some(42));
+
+        for path in [
+            format!("/api/v0/pools/{POOL_ID}/metadata"),
+            format!("/api/v0/pools/{POOL_ID}"),
+        ] {
+            let request = seen.recv().unwrap();
+            assert_eq!(request.request_line, format!("GET {path} HTTP/1.1"));
+            assert_eq!(request.project_id.as_deref(), Some("mainnetABC"));
+        }
+    }
+
+    #[test]
+    fn test_blockfrost_client_requires_project_id() {
+        let result = BlockfrostClient::new(
+            SecretString::from(""),
+            Some("http://localhost:3000/api/v0"),
+            &HttpPoolConfig::default(),
+        );
+        assert!(matches!(result, Err(SPOClientError::MissingBlockfrostId)));
     }
 }
