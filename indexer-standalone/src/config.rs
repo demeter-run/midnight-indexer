@@ -245,3 +245,29 @@ fn spo_stake_refresh_default() -> StakeRefreshConfig {
         max_rps: 2,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SpoNodeConfig;
+    use secrecy::ExposeSecret;
+    use spo_indexer::infra::spo_client::{self, HttpPoolConfig};
+    use std::time::Duration;
+
+    #[test]
+    fn test_spo_node_config_keeps_blockfrost_settings() {
+        let config = spo_client::Config::from(SpoNodeConfig {
+            url: "ws://localhost:9944".to_owned(),
+            blockfrost_id: "mainnetABC".to_owned(),
+            blockfrost_base_url: Some("http://localhost:3000/api/v0".to_owned()),
+            reconnect_max_delay: Duration::from_secs(1),
+            reconnect_max_attempts: 3,
+            http_pool: HttpPoolConfig::default(),
+        });
+
+        assert_eq!(config.blockfrost_id.expose_secret(), "mainnetABC");
+        assert_eq!(
+            config.blockfrost_base_url.as_deref(),
+            Some("http://localhost:3000/api/v0")
+        );
+    }
+}

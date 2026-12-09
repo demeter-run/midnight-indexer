@@ -116,17 +116,14 @@ pub struct SPOClient {
 impl SPOClient {
     /// Create a new [SPOClient] with the given [Config].
     pub async fn new(config: Config) -> Result<Self, SPOClientError> {
+        let blockfrost = BlockfrostClient::from_config(&config)?;
+
         let Config {
             url,
-            blockfrost_id,
-            blockfrost_base_url,
             reconnect_max_delay,
             reconnect_max_attempts,
-            http_pool,
+            ..
         } = config;
-
-        let blockfrost =
-            BlockfrostClient::new(blockfrost_id, blockfrost_base_url.as_deref(), &http_pool)?;
 
         let retry_policy = ExponentialBackoff::from_millis(10)
             .max_delay(reconnect_max_delay)
@@ -372,16 +369,22 @@ struct BlockfrostClient {
 }
 
 impl BlockfrostClient {
-    fn new(
-        blockfrost_id: SecretString,
-        configured_base_url: Option<&str>,
-        http_pool: &HttpPoolConfig,
-    ) -> Result<Self, SPOClientError> {
+    /// Build both clients from the node [Config]: its project id, its optional base URL
+    /// and its pool tuning. The only constructor, so the setting cannot be dropped on the
+    /// way from configuration to the clients.
+    fn from_config(config: &Config) -> Result<Self, SPOClientError> {
+        let Config {
+            blockfrost_id,
+            blockfrost_base_url,
+            http_pool,
+            ..
+        } = config;
+
         if blockfrost_id.expose_secret().is_empty() {
             return Err(SPOClientError::MissingBlockfrostId);
         }
 
-        let base_url = resolve_blockfrost_base_url(configured_base_url, &blockfrost_id)?;
+        let base_url = resolve_blockfrost_base_url(blockfrost_base_url.as_deref(), blockfrost_id)?;
 
         // Both clients must target the same base URL, so the crate's own project-id based
         // URL selection is overridden.
@@ -403,7 +406,7 @@ impl BlockfrostClient {
         Ok(Self {
             api,
             http,
-            blockfrost_id,
+            blockfrost_id: blockfrost_id.clone(),
             base_url,
         })
     }
@@ -517,7 +520,10 @@ fn resolve_blockfrost_base_url(
 
 fn tuned_client_builder(http_pool: &HttpPoolConfig) -> ClientBuilder {
     let user_agent = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+    // Redirects are not followed: reqwest would resend the `project_id` header to the
+    // redirect target, which may be another host than the configured base URL.
     ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(user_agent)
         .pool_max_idle_per_host(http_pool.max_idle_per_host)
         .pool_idle_timeout(http_pool.idle_timeout)
@@ -576,14 +582,17 @@ pub enum SPOClientError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockfrostClient, HttpPoolConfig, SPOClientError, resolve_blockfrost_base_url};
+    use super::{BlockfrostClient, Config, SPOClientError, resolve_blockfrost_base_url};
     use secrecy::SecretString;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         sync::mpsc,
         thread,
+        time::Duration,
     };
+
+    const POOL_ID: &str = "0f292fcaa02b8b2f9b3c8f9fd8e0bb21abedb692a6d5058df3ef2735";
 
     fn resolve(configured: Option<&str>, id: &str) -> Result<String, SPOClientError> {
         resolve_blockfrost_base_url(configured, &SecretString::from(id))
@@ -623,20 +632,46 @@ mod tests {
         }
     }
 
+    /// A node [Config] deserialized the way the indexer reads it.
+    fn config(blockfrost_id: &str, blockfrost_base_url: Option<&str>) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "url": "ws://localhost:9944",
+            "blockfrost_id": blockfrost_id,
+            "blockfrost_base_url": blockfrost_base_url,
+            "reconnect_max_delay": "1s",
+            "reconnect_max_attempts": 3,
+        }))
+        .unwrap()
+    }
+
     /// A request seen by [serve]: its request line and its `project_id` header.
     struct Seen {
         request_line: String,
         project_id: Option<String>,
     }
 
-    /// Serve `bodies` in order, one connection each, reporting every request seen.
-    fn serve(bodies: Vec<&'static str>) -> (String, mpsc::Receiver<Seen>) {
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn found(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    /// Serve `responses` in order, one connection each, reporting every request seen.
+    /// Returns the server's base URL (`http://<address>/api/v0`).
+    fn serve(responses: Vec<String>) -> (String, mpsc::Receiver<Seen>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, receiver) = mpsc::channel();
 
         thread::spawn(move || {
-            for body in bodies {
+            for response in responses {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut request_line = String::new();
@@ -655,10 +690,6 @@ mod tests {
                         project_id = Some(value.trim().to_owned());
                     }
                 }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 reader.get_mut().write_all(response.as_bytes()).unwrap();
                 let request_line = request_line.trim_end().to_owned();
                 sender
@@ -675,18 +706,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_blockfrost_client_sends_both_calls_to_configured_url() {
-        const POOL_ID: &str = "0f292fcaa02b8b2f9b3c8f9fd8e0bb21abedb692a6d5058df3ef2735";
         let metadata = r#"{"pool_id":"pool1x","hex":"0f292fcaa02b8b2f9b3c8f9fd8e0bb21abedb692a6d5058df3ef2735","url":null,"hash":null,"ticker":"TICK","name":"Pool","description":null,"homepage":null}"#;
         let pool = r#"{"live_stake":"42","active_stake":"41","live_delegators":3}"#;
-        let (base_url, seen) = serve(vec![metadata, pool]);
+        let (base_url, seen) = serve(vec![ok(metadata), ok(pool)]);
 
         // A trailing slash on the configured URL must not double the path separator.
-        let client = BlockfrostClient::new(
-            SecretString::from("mainnetABC"),
-            Some(&format!("{base_url}/")),
-            &HttpPoolConfig::default(),
-        )
-        .unwrap();
+        let client =
+            BlockfrostClient::from_config(&config("mainnetABC", Some(&format!("{base_url}/"))))
+                .unwrap();
 
         let meta = client.get_pool_metadata(POOL_ID.to_owned()).await.unwrap();
         assert_eq!(meta.ticker, "TICK");
@@ -703,13 +730,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_blockfrost_client_does_not_follow_redirects() {
+        let (other_url, other_seen) = serve(vec![ok("{}"), ok("{}")]);
+        let (base_url, seen) = serve(vec![
+            found(&format!("{other_url}/pools/{POOL_ID}/metadata")),
+            found(&format!("{other_url}/pools/{POOL_ID}")),
+        ]);
+
+        let client = BlockfrostClient::from_config(&config("mainnetABC", Some(&base_url))).unwrap();
+
+        assert!(client.get_pool_metadata(POOL_ID.to_owned()).await.is_err());
+        assert!(client.get_pool_data(POOL_ID).await.is_err());
+
+        // Each call reached the configured server once, and the key went nowhere else.
+        for _ in 0..2 {
+            assert!(seen.recv().unwrap().project_id.is_some());
+        }
+        assert!(other_seen.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
     #[test]
     fn test_blockfrost_client_requires_project_id() {
-        let result = BlockfrostClient::new(
-            SecretString::from(""),
-            Some("http://localhost:3000/api/v0"),
-            &HttpPoolConfig::default(),
-        );
+        let result =
+            BlockfrostClient::from_config(&config("", Some("http://localhost:3000/api/v0")));
         assert!(matches!(result, Err(SPOClientError::MissingBlockfrostId)));
     }
 }
