@@ -21,6 +21,7 @@ use crate::{
             merkle_tree_collapsed_update::{CollapsedMerkleTree, MerkleTreeCollapsedUpdate},
             session_id::SessionId,
             transaction::RegularTransaction,
+            wallet_operations,
         },
     },
 };
@@ -145,8 +146,11 @@ where
         cx: &'a Context<'a>,
         #[graphql(secret)] session_id: SessionId,
         index: Option<u64>,
-    ) -> Result<impl Stream<Item = ApiResult<ShieldedTransactionsEvent<S>>> + use<'a, S, B>, ApiError>
-    {
+    ) -> async_graphql::Result<
+        impl Stream<Item = ApiResult<ShieldedTransactionsEvent<S>>> + use<'a, S, B>,
+    > {
+        wallet_operations::ensure_enabled(cx)?;
+
         cx.get_metrics().wallets_connected.increment(1);
 
         let session_id = session_id

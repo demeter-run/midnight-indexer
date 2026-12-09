@@ -14,8 +14,8 @@
 use crate::{
     domain::storage::Storage,
     infra::api::{
-        ApiResult, ContextExt, OptionExt, ResultExt,
-        v4::{session_id::SessionId, viewing_key::ViewingKey},
+        ContextExt, OptionExt, ResultExt,
+        v4::{session_id::SessionId, viewing_key::ViewingKey, wallet_operations},
     },
 };
 use async_graphql::{Context, InputObject, Object, scalar};
@@ -46,7 +46,9 @@ where
         cx: &Context<'_>,
         #[graphql(secret)] viewing_key: ViewingKey,
         options: Option<ConnectOptions>,
-    ) -> ApiResult<SessionId> {
+    ) -> async_graphql::Result<SessionId> {
+        wallet_operations::ensure_enabled(cx)?;
+
         let viewing_key = viewing_key
             .try_into_domain(cx.get_network_id())
             .map_err_into_client_error(|| "invalid viewing key")?;
@@ -84,7 +86,9 @@ where
         &self,
         cx: &Context<'_>,
         #[graphql(secret)] session_id: SessionId,
-    ) -> ApiResult<Unit> {
+    ) -> async_graphql::Result<Unit> {
+        wallet_operations::ensure_enabled(cx)?;
+
         let session_id = session_id
             .try_into()
             .map_err_into_client_error(|| "invalid session ID")?;

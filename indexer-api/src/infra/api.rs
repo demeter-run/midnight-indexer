@@ -120,6 +120,7 @@ where
             subscription_config,
             quota_config,
             contract_state_cache_config,
+            wallet_operations,
         } = self.config;
 
         let app = make_app(
@@ -134,6 +135,7 @@ where
             subscription_config,
             quota_config,
             contract_state_cache_config,
+            wallet_operations,
         );
 
         let listener = TcpListener::bind((address, port))
@@ -168,6 +170,15 @@ pub struct Config {
 
     #[serde(rename = "contract_state_cache")]
     pub contract_state_cache_config: ContractStateCacheConfig,
+
+    /// Whether the wallet operations `connect`, `disconnect` and `shieldedTransactions` are
+    /// served. When false they are refused, so the API never receives a viewing key.
+    #[serde(default = "wallet_operations_default")]
+    pub wallet_operations: bool,
+}
+
+fn wallet_operations_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -291,6 +302,7 @@ fn make_app<S, B>(
     subscription_config: SubscriptionConfig,
     quota_config: QuotaConfig,
     contract_state_cache_config: ContractStateCacheConfig,
+    wallet_operations: bool,
 ) -> Router
 where
     S: Storage,
@@ -313,6 +325,7 @@ where
         quotas,
         progress_cache,
         contract_state_cache,
+        wallet_operations,
     );
 
     // For some reason the FastraceLayer and RequestBodyLimitLayer cannot be put into a

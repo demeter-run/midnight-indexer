@@ -86,6 +86,9 @@ infra:
   api:
     address: "0.0.0.0"
     port: 8088
+    # The wallet operations connect, disconnect and shieldedTransactions, the only ones that take
+    # a viewing key; when false they are refused and no wallets are indexed. Defaults to true.
+    wallet_operations: false
     request_body_limit: "1MiB"
     max_complexity: 200
     max_depth: 15
