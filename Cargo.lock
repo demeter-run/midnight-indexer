@@ -3857,6 +3857,7 @@ dependencies = [
  "anyhow",
  "byte-unit-serde",
  "chain-indexer",
+ "figment",
  "humantime-serde",
  "indexer-api",
  "indexer-common",

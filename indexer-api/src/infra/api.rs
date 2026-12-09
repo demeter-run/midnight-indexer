@@ -697,11 +697,114 @@ pub struct InnerApiError(String, #[source] Option<Arc<dyn StdError + Send + Sync
 
 #[cfg(test)]
 mod tests {
-    use crate::infra::api::redirect_api_to_latest;
-    use axum::{
-        extract::OriginalUri,
-        http::{StatusCode, Uri, header},
+    use crate::{
+        domain::storage::NoopStorage,
+        infra::api::{
+            Config, ledger_query_limit::LedgerQueryLimiter, make_app, redirect_api_to_latest,
+            v4::wallet_operations::OPERATION_DISABLED,
+        },
     };
+    use axum::{
+        body::Body,
+        extract::OriginalUri,
+        http::{self, StatusCode, Uri, header},
+    };
+    use indexer_common::domain::{NetworkId, NoopSubscriber};
+    use serde_json::{Value, json};
+    use std::{
+        num::NonZeroUsize,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    /// An API configuration, with `wallet_operations` left out when `None`.
+    fn config(wallet_operations: Option<bool>) -> Config {
+        let batch = json!({ "batch_size": 10 });
+        let mut config = json!({
+            "address": "127.0.0.1",
+            "port": 8088,
+            "request_body_limit": "1MiB",
+            "max_complexity": 200,
+            "max_depth": 15,
+            "subscription": {
+                "blocks": batch,
+                "contract_actions": batch,
+                "contract_events": batch,
+                "dust_generations": batch,
+                "dust_ledger_events": batch,
+                "dust_nullifier_transactions": batch,
+                "progress_cache": { "max_capacity": 10, "time_to_live": "1s" },
+                "shielded_nullifier_transactions": batch,
+                "shielded_transactions": {
+                    "batch_size": 10,
+                    "progress_update_interval": "30s",
+                    "keep_wallet_alive_interval": "1m",
+                },
+                "unshielded_transactions": { "batch_size": 10, "progress_update_interval": "30s" },
+                "zswap_ledger_events": batch,
+            },
+            "quota": {
+                "max_concurrent_per_connection": 10,
+                "max_session_subscriptions_per_minute": 10,
+            },
+            "contract_state_cache": {
+                "max_capacity": "1MiB",
+                "time_to_idle": "1m",
+                "max_concurrent_loads": 1,
+            },
+        });
+        if let Some(wallet_operations) = wallet_operations {
+            config["wallet_operations"] = json!(wallet_operations);
+        }
+        serde_json::from_value(config).expect("API config is valid")
+    }
+
+    /// POSTs `connect` to the app the server builds from `config`, and returns its first error.
+    async fn connect(config: Config) -> Value {
+        let mut app = make_app(
+            Arc::new(AtomicBool::new(true)),
+            NetworkId::try_from("undeployed").expect("network ID is valid"),
+            NoopStorage,
+            NoopSubscriber,
+            LedgerQueryLimiter::new(NonZeroUsize::MIN),
+            config.request_body_limit as usize,
+            config.max_complexity,
+            config.max_depth,
+            config.subscription_config,
+            config.quota_config,
+            config.contract_state_cache_config,
+            config.wallet_operations,
+        );
+
+        let query = r#"mutation { connect(viewingKey: "not-a-viewing-key") }"#;
+        let request = http::Request::post("/api/v4/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "query": query }).to_string()))
+            .expect("request is valid");
+        let response = tower::Service::call(&mut app, request)
+            .await
+            .expect("router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body is readable");
+        let body = serde_json::from_slice::<Value>(&body).expect("body is JSON");
+        body["errors"][0].clone()
+    }
+
+    /// The setting reaches the schema the server builds, and is on unless configured.
+    #[tokio::test]
+    async fn test_wallet_operations_setting_reaches_schema() {
+        let error = connect(config(Some(false))).await;
+        assert_eq!(error["extensions"]["code"], OPERATION_DISABLED, "{error}");
+
+        for config in [config(Some(true)), config(None)] {
+            assert!(config.wallet_operations);
+            let error = connect(config).await;
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with("invalid viewing key"), "{error}");
+        }
+    }
 
     /// Regression for #1085, an unrecognised path under `/api/v4` must not redirect to a
     /// `/api/v4/v4/...` URL (which would loop indefinitely). Same guard applies to `/api/v3`.

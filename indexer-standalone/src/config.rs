@@ -248,7 +248,11 @@ fn spo_stake_refresh_default() -> StakeRefreshConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::SpoNodeConfig;
+    use super::{Config, SpoNodeConfig};
+    use figment::{
+        Figment,
+        providers::{Format, Serialized, Yaml},
+    };
     use secrecy::ExposeSecret;
     use spo_indexer::infra::spo_client::{self, HttpPoolConfig};
     use std::time::Duration;
@@ -269,5 +273,25 @@ mod tests {
             config.blockfrost_base_url.as_deref(),
             Some("http://localhost:3000/api/v0")
         );
+    }
+
+    /// The configuration shipped in the image switches the wallet operations off.
+    #[test]
+    fn test_shipped_config_disables_wallet_operations() {
+        let config = Figment::new()
+            .merge(Yaml::file_exact(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/config.yaml"
+            )))
+            // The secrets the shipped file leaves to the environment.
+            .merge(Serialized::default("infra.secret", "placeholder"))
+            .merge(Serialized::default(
+                "infra.spo_node.blockfrost_id",
+                "placeholder",
+            ))
+            .extract::<Config>()
+            .expect("shipped config is valid");
+
+        assert!(!config.infra_config.api_config.wallet_operations);
     }
 }

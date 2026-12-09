@@ -284,16 +284,26 @@ mod tests {
                 graphql_no_batch, schema_builder,
                 wallet_operations::{
                     MESSAGE, OPERATION_DISABLED, WalletOperationsDisabled, WalletOperationsGuard,
-                    selects_wallet_operation,
+                    disable, selects_wallet_operation,
                 },
             },
         },
     };
-    use async_graphql::{Request, Response, Schema, Variables, parser::parse_query};
+    use async_graphql::{
+        Request, Response, Schema, ServerResult, Variables,
+        extensions::{
+            Extension as GraphQLExtension, ExtensionContext, ExtensionFactory, NextPrepareRequest,
+        },
+        parser::parse_query,
+    };
     use axum::{Extension, Router, body::Body, http, routing::post};
     use futures::StreamExt;
     use indexer_common::domain::{NetworkId, NoopSubscriber};
     use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     type NoopSchema = Schema<
         crate::infra::api::v4::query::Query<NoopStorage>,
@@ -462,6 +472,54 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(message.starts_with("invalid session ID"), "{response}");
+
+        let response = execute(&schema, r#"mutation { disconnect(sessionId: "00") }"#).await;
+        let message = response["errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.starts_with("invalid session ID"), "{response}");
+    }
+
+    /// Records whether the schema data holds [`WalletOperationsDisabled`].
+    #[derive(Clone, Default)]
+    struct MarkerProbe(Arc<AtomicBool>);
+
+    impl ExtensionFactory for MarkerProbe {
+        fn create(&self) -> Arc<dyn GraphQLExtension> {
+            Arc::new(self.clone())
+        }
+    }
+
+    #[async_graphql::async_trait::async_trait]
+    impl GraphQLExtension for MarkerProbe {
+        async fn prepare_request(
+            &self,
+            ctx: &ExtensionContext<'_>,
+            request: Request,
+            next: NextPrepareRequest<'_>,
+        ) -> ServerResult<Request> {
+            let marked = ctx.data_opt::<WalletOperationsDisabled>().is_some();
+            self.0.store(marked, Ordering::SeqCst);
+            next.run(ctx, request).await
+        }
+    }
+
+    /// `disable` gives the resolvers the marker they refuse on, besides adding the guard.
+    #[tokio::test]
+    async fn test_disable_marks_schema_for_resolvers() {
+        for disabled in [false, true] {
+            let probe = MarkerProbe::default();
+            let builder = schema_builder::<NoopStorage, NoopSubscriber>().extension(probe.clone());
+            let builder = if disabled { disable(builder) } else { builder };
+            let schema = builder
+                .data(Metrics::default())
+                .data(NetworkId::try_from("undeployed").expect("network ID is valid"))
+                .finish();
+
+            let response = execute(&schema, "query { __typename }").await;
+            assert_eq!(response, json!({ "data": { "__typename": "Query" } }));
+            assert_eq!(probe.0.load(Ordering::SeqCst), disabled);
+        }
     }
 
     /// The resolvers refuse on their own, without the extension.
@@ -673,10 +731,22 @@ mod tests {
             }
         }
 
-        /// A refused subscribe gets an `error` for its id and nothing else; the connection stays
-        /// open and serves a block subscription.
+        /// Over `graphql-transport-ws`, a refused subscribe gets an `error` for its id and nothing
+        /// else; the connection stays open and serves a block subscription.
         #[tokio::test]
         async fn test_refused_subscribe_gets_error_and_socket_stays_open() {
+            refused_operation_gets_error("graphql-transport-ws", "subscribe", "next").await;
+        }
+
+        /// The same over the legacy `graphql-ws`, where async-graphql sends results as `data`.
+        #[tokio::test]
+        async fn test_refused_start_gets_error_over_legacy_protocol() {
+            refused_operation_gets_error("graphql-ws", "start", "data").await;
+        }
+
+        /// Runs a refused and then an allowed subscription over one connection speaking
+        /// `protocol`, whose client starts operations with `start` and gets results as `result`.
+        async fn refused_operation_gets_error(protocol_name: &str, start: &str, result: &str) {
             let quotas = SubscriptionQuotas::new(QuotaConfig {
                 max_concurrent_per_connection: NonZeroUsize::new(10).expect("10 is non-zero"),
                 max_session_subscriptions_per_minute: NonZeroU32::new(10).expect("10 is non-zero"),
@@ -693,7 +763,7 @@ mod tests {
             let (mut client, incoming) = mpsc::unbounded();
             let (outgoing, mut server) = mpsc::unbounded();
             let socket = ServerSocket { incoming, outgoing };
-            let protocol = protocol("graphql-transport-ws").await;
+            let protocol = protocol(protocol_name).await;
             let serve = tokio::spawn(serve_graphql_ws(socket, schema, protocol));
 
             let send = |message: Value| Message::Text(message.to_string().into());
@@ -708,7 +778,7 @@ mod tests {
 
             client
                 .send(send(json!({
-                    "type": "subscribe",
+                    "type": start,
                     "id": "1",
                     "payload": {
                         "query": r#"subscription { shieldedTransactions(sessionId: "00") { __typename } }"#,
@@ -729,7 +799,7 @@ mod tests {
 
             client
                 .send(send(json!({
-                    "type": "subscribe",
+                    "type": start,
                     "id": "2",
                     "payload": { "query": "subscription { blocks(offset: { height: 0 }) { height } }" },
                 })))
@@ -738,7 +808,7 @@ mod tests {
             // No `complete` for the refused operation comes before the block.
             assert_eq!(
                 receive(&mut server).await,
-                json!({ "type": "next", "id": "2", "payload": { "data": { "blocks": { "height": 0 } } } })
+                json!({ "type": result, "id": "2", "payload": { "data": { "blocks": { "height": 0 } } } })
             );
 
             drop(client);
