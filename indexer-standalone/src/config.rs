@@ -208,6 +208,8 @@ pub struct SpoNodeConfig {
     pub url: String,
     #[serde(alias = "blockfrostId")]
     pub blockfrost_id: String,
+    #[serde(default, alias = "blockfrostBaseUrl")]
+    pub blockfrost_base_url: Option<String>,
     #[serde(with = "humantime_serde")]
     pub reconnect_max_delay: Duration,
     pub reconnect_max_attempts: usize,
@@ -220,6 +222,7 @@ impl From<SpoNodeConfig> for spo_client::Config {
         Self {
             url: config.url,
             blockfrost_id: secrecy::SecretString::from(config.blockfrost_id),
+            blockfrost_base_url: config.blockfrost_base_url,
             reconnect_max_delay: config.reconnect_max_delay,
             reconnect_max_attempts: config.reconnect_max_attempts,
             http_pool: config.http_pool,
@@ -240,5 +243,31 @@ fn spo_stake_refresh_default() -> StakeRefreshConfig {
         period_secs: 900,
         page_size: 100,
         max_rps: 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpoNodeConfig;
+    use secrecy::ExposeSecret;
+    use spo_indexer::infra::spo_client::{self, HttpPoolConfig};
+    use std::time::Duration;
+
+    #[test]
+    fn test_spo_node_config_keeps_blockfrost_settings() {
+        let config = spo_client::Config::from(SpoNodeConfig {
+            url: "ws://localhost:9944".to_owned(),
+            blockfrost_id: "mainnetABC".to_owned(),
+            blockfrost_base_url: Some("http://localhost:3000/api/v0".to_owned()),
+            reconnect_max_delay: Duration::from_secs(1),
+            reconnect_max_attempts: 3,
+            http_pool: HttpPoolConfig::default(),
+        });
+
+        assert_eq!(config.blockfrost_id.expose_secret(), "mainnetABC");
+        assert_eq!(
+            config.blockfrost_base_url.as_deref(),
+            Some("http://localhost:3000/api/v0")
+        );
     }
 }
