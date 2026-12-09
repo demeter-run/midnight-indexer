@@ -28,6 +28,9 @@ spo-indexer     = { path = "../spo-indexer", optional = true }
 tokio           = { workspace = true, features = [ "macros", "rt-multi-thread", "signal" ] }
 wallet-indexer  = { path = "../wallet-indexer", optional = true }
 
+[dev-dependencies]
+figment = { workspace = true, features = [ "yaml" ] }
+
 [features]
 cloud = [  ]
 standalone = [

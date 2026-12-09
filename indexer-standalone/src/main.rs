@@ -70,7 +70,7 @@ fn run() -> anyhow::Result<()> {
         application as spo_app,
         infra::{spo_client::SPOClient, storage as spo_storage},
     };
-    use std::{num::NonZeroUsize, panic};
+    use std::{future, num::NonZeroUsize, panic};
     use tokio::{
         runtime::Builder,
         select,
@@ -128,6 +128,15 @@ fn run() -> anyhow::Result<()> {
         api_config,
         secret,
     } = infra_config;
+
+    // Without wallet operations no viewing key is accepted, so there are no wallets to index.
+    let wallet_operations = api_config.wallet_operations;
+    let state = if wallet_operations {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    info!(wallet_operations; "wallet operations {state}");
 
     // Cap the blocking pool explicitly (issue #595): a ledger walk occupies a blocking thread for
     // its whole duration via the `block_in_place` core handoff. In standalone the chain-indexer,
@@ -238,21 +247,29 @@ fn run() -> anyhow::Result<()> {
             api_app::run(application_config.clone().into(), api, subscriber)
         });
 
-        let wallet_indexer = task::spawn({
-            let storage = wallet_storage::Storage::new(cipher, pool);
-            let publisher = pub_sub.publisher();
-            let subscriber = pub_sub.subscriber();
-            let sigterm =
-                signal(SignalKind::terminate()).expect("SIGTERM handler can be registered");
+        let wallet_indexer = wallet_operations.then(|| {
+            task::spawn({
+                let storage = wallet_storage::Storage::new(cipher, pool);
+                let publisher = pub_sub.publisher();
+                let subscriber = pub_sub.subscriber();
+                let sigterm =
+                    signal(SignalKind::terminate()).expect("SIGTERM handler can be registered");
 
-            wallet_app::run(
-                application_config.into(),
-                storage,
-                publisher,
-                subscriber,
-                sigterm,
-            )
+                wallet_app::run(
+                    application_config.into(),
+                    storage,
+                    publisher,
+                    subscriber,
+                    sigterm,
+                )
+            })
         });
+        let wallet_indexer = async move {
+            match wallet_indexer {
+                Some(wallet_indexer) => wallet_indexer.await,
+                None => future::pending().await,
+            }
+        };
 
         select! {
             result = chain_indexer => handle_exit("chain-indexer", result),

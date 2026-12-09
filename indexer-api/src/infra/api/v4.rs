@@ -31,6 +31,7 @@ pub mod system_parameters;
 pub mod transaction;
 pub mod unshielded;
 pub mod viewing_key;
+pub mod wallet_operations;
 pub mod ws_deflate;
 
 use crate::{
@@ -387,6 +388,7 @@ pub fn make_app<S, B>(
     quotas: SubscriptionQuotas,
     progress_cache: ProgressCache,
     contract_state_cache: ContractStateCache,
+    wallet_operations: bool,
 ) -> Router<Arc<AtomicBool>>
 where
     S: Storage,
@@ -394,7 +396,14 @@ where
 {
     let metrics = Metrics::default();
 
-    let schema = schema_builder::<S, B>()
+    let schema_builder = schema_builder::<S, B>();
+    let schema_builder = if wallet_operations {
+        schema_builder
+    } else {
+        wallet_operations::disable(schema_builder)
+    };
+
+    let schema = schema_builder
         .data(network_id)
         .data(ledger_state_cache)
         .data(ledger_query_limiter)
@@ -484,18 +493,23 @@ async fn serve_graphql_ws<St, S, B>(
     protocol: GraphQLProtocol,
 ) where
     St: futures::Stream<Item = Result<axum::extract::ws::Message, axum::Error>>
-        + futures::Sink<axum::extract::ws::Message, Error = axum::Error>,
+        + futures::Sink<axum::extract::ws::Message, Error = axum::Error>
+        + Unpin,
     S: Storage,
     B: Subscriber,
 {
-    GraphQLWebSocket::new(stream, schema, protocol)
-        .on_connection_init(|_payload: serde_json::Value| async move {
-            let mut data = Data::default();
-            data.insert(PerConnectionCounter::default());
-            Ok(data)
-        })
-        .serve()
-        .await
+    GraphQLWebSocket::new(
+        wallet_operations::RefusalFrames::new(stream),
+        schema,
+        protocol,
+    )
+    .on_connection_init(|_payload: serde_json::Value| async move {
+        let mut data = Data::default();
+        data.insert(PerConnectionCounter::default());
+        Ok(data)
+    })
+    .serve()
+    .await
 }
 
 // This prevents batch requests, because `GraphQLRequest` only accepts single requests.

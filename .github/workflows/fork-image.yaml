@@ -3,7 +3,7 @@ name: fork-image
 # Builds the indexer-standalone image natively for linux/amd64 and linux/arm64.
 # A push to demeter-4.4 publishes ghcr.io/demeter-run/midnight-indexer:<short sha>
 # as one multi-arch manifest; a pull request builds both images without pushing
-# and runs the spo-indexer and indexer-standalone tests.
+# and runs the indexer-api, spo-indexer and indexer-standalone tests.
 
 on:
   push:
@@ -41,8 +41,8 @@ jobs:
       - name: Install Rust from rust-toolchain.toml
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
 
-      - name: Test spo-indexer and indexer-standalone
-        run: cargo test -p spo-indexer -p indexer-standalone --features standalone --locked
+      - name: Test indexer-api, spo-indexer and indexer-standalone
+        run: cargo test -p indexer-api -p spo-indexer -p indexer-standalone --features standalone --locked
 
   image:
     name: image (${{ matrix.arch }})

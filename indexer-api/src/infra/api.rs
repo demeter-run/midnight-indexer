@@ -111,29 +111,15 @@ where
         network_id: NetworkId,
         caught_up: Arc<AtomicBool>,
     ) -> Result<(), Self::Error> {
-        let Config {
-            address,
-            port,
-            request_body_limit,
-            max_complexity,
-            max_depth,
-            subscription_config,
-            quota_config,
-            contract_state_cache_config,
-        } = self.config;
+        let Config { address, port, .. } = self.config;
 
-        let app = make_app(
+        let app = make_app_from_config(
+            self.config,
             caught_up,
             network_id,
             self.storage,
             self.subscriber,
             self.ledger_query_limiter,
-            request_body_limit as usize,
-            max_complexity,
-            max_depth,
-            subscription_config,
-            quota_config,
-            contract_state_cache_config,
         );
 
         let listener = TcpListener::bind((address, port))
@@ -168,6 +154,15 @@ pub struct Config {
 
     #[serde(rename = "contract_state_cache")]
     pub contract_state_cache_config: ContractStateCacheConfig,
+
+    /// Whether the wallet operations `connect`, `disconnect` and `shieldedTransactions` are
+    /// served. When false they are refused, so the API never receives a viewing key.
+    #[serde(default = "wallet_operations_default")]
+    pub wallet_operations: bool,
+}
+
+fn wallet_operations_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -278,6 +273,47 @@ impl Default for Metrics {
     }
 }
 
+/// Build the app [AxumApi::serve] serves from the API's configuration.
+fn make_app_from_config<S, B>(
+    config: Config,
+    caught_up: Arc<AtomicBool>,
+    network_id: NetworkId,
+    storage: S,
+    subscriber: B,
+    ledger_query_limiter: LedgerQueryLimiter,
+) -> Router
+where
+    S: Storage,
+    B: Subscriber,
+{
+    let Config {
+        address: _,
+        port: _,
+        request_body_limit,
+        max_complexity,
+        max_depth,
+        subscription_config,
+        quota_config,
+        contract_state_cache_config,
+        wallet_operations,
+    } = config;
+
+    make_app(
+        caught_up,
+        network_id,
+        storage,
+        subscriber,
+        ledger_query_limiter,
+        request_body_limit as usize,
+        max_complexity,
+        max_depth,
+        subscription_config,
+        quota_config,
+        contract_state_cache_config,
+        wallet_operations,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_app<S, B>(
     caught_up: Arc<AtomicBool>,
@@ -291,6 +327,7 @@ fn make_app<S, B>(
     subscription_config: SubscriptionConfig,
     quota_config: QuotaConfig,
     contract_state_cache_config: ContractStateCacheConfig,
+    wallet_operations: bool,
 ) -> Router
 where
     S: Storage,
@@ -313,6 +350,7 @@ where
         quotas,
         progress_cache,
         contract_state_cache,
+        wallet_operations,
     );
 
     // For some reason the FastraceLayer and RequestBodyLimitLayer cannot be put into a
@@ -684,11 +722,117 @@ pub struct InnerApiError(String, #[source] Option<Arc<dyn StdError + Send + Sync
 
 #[cfg(test)]
 mod tests {
-    use crate::infra::api::redirect_api_to_latest;
-    use axum::{
-        extract::OriginalUri,
-        http::{StatusCode, Uri, header},
+    use crate::{
+        domain::storage::NoopStorage,
+        infra::api::{
+            Config,
+            ledger_query_limit::LedgerQueryLimiter,
+            make_app_from_config, redirect_api_to_latest,
+            v4::wallet_operations::{MESSAGE, OPERATION_DISABLED},
+        },
     };
+    use axum::{
+        body::Body,
+        extract::OriginalUri,
+        http::{self, StatusCode, Uri, header},
+    };
+    use indexer_common::domain::{NetworkId, NoopSubscriber};
+    use serde_json::{Value, json};
+    use std::{
+        num::NonZeroUsize,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    /// An API configuration, with `wallet_operations` left out when `None`.
+    fn config(wallet_operations: Option<bool>) -> Config {
+        let batch = json!({ "batch_size": 10 });
+        let mut config = json!({
+            "address": "127.0.0.1",
+            "port": 8088,
+            "request_body_limit": "1MiB",
+            "max_complexity": 200,
+            "max_depth": 15,
+            "subscription": {
+                "blocks": batch,
+                "contract_actions": batch,
+                "contract_events": batch,
+                "dust_generations": batch,
+                "dust_ledger_events": batch,
+                "dust_nullifier_transactions": batch,
+                "progress_cache": { "max_capacity": 10, "time_to_live": "1s" },
+                "shielded_nullifier_transactions": batch,
+                "shielded_transactions": {
+                    "batch_size": 10,
+                    "progress_update_interval": "30s",
+                    "keep_wallet_alive_interval": "1m",
+                },
+                "unshielded_transactions": { "batch_size": 10, "progress_update_interval": "30s" },
+                "zswap_ledger_events": batch,
+            },
+            "quota": {
+                "max_concurrent_per_connection": 10,
+                "max_session_subscriptions_per_minute": 10,
+            },
+            "contract_state_cache": {
+                "max_capacity": "1MiB",
+                "time_to_idle": "1m",
+                "max_concurrent_loads": 1,
+            },
+        });
+        if let Some(wallet_operations) = wallet_operations {
+            config["wallet_operations"] = json!(wallet_operations);
+        }
+        serde_json::from_value(config).expect("API config is valid")
+    }
+
+    const CONNECT: &str = r#"mutation { connect(viewingKey: "not-a-viewing-key") }"#;
+
+    /// POSTs `query` to the app the server builds from `config`, and returns the response body.
+    async fn post(config: Config, query: &str) -> Value {
+        let mut app = make_app_from_config(
+            config,
+            Arc::new(AtomicBool::new(true)),
+            NetworkId::try_from("undeployed").expect("network ID is valid"),
+            NoopStorage,
+            NoopSubscriber,
+            LedgerQueryLimiter::new(NonZeroUsize::MIN),
+        );
+
+        let request = http::Request::post("/api/v4/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "query": query }).to_string()))
+            .expect("request is valid");
+        let response = tower::Service::call(&mut app, request)
+            .await
+            .expect("router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body is readable");
+        serde_json::from_slice::<Value>(&body).expect("body is JSON")
+    }
+
+    /// The setting reaches the schema the server builds, and is on unless configured.
+    /// Disabled, the guard refuses before validation with exactly one error.
+    #[tokio::test]
+    async fn test_wallet_operations_setting_reaches_schema() {
+        let refused = json!({
+            "data": null,
+            "errors": [{ "message": MESSAGE, "extensions": { "code": OPERATION_DISABLED } }],
+        });
+        for query in [CONNECT, "mutation { connect }"] {
+            let body = post(config(Some(false)), query).await;
+            assert_eq!(body, refused, "{query}");
+        }
+
+        for config in [config(Some(true)), config(None)] {
+            assert!(config.wallet_operations);
+            let error = post(config, CONNECT).await["errors"][0].clone();
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with("invalid viewing key"), "{error}");
+        }
+    }
 
     /// Regression for #1085, an unrecognised path under `/api/v4` must not redirect to a
     /// `/api/v4/v4/...` URL (which would loop indefinitely). Same guard applies to `/api/v3`.
