@@ -11,13 +11,16 @@ This branch tracks the upstream release tag **`v4.4.101`** of
   component can call any Blockfrost-compatible API: set
   `APP__INFRA__NODE__BLOCKFROST_BASE_URL` for `spo-indexer`, or
   `APP__INFRA__SPO_NODE__BLOCKFROST_BASE_URL` for `indexer-standalone`. Unset,
-  the URL is derived from the Blockfrost key's prefix, as upstream does. A
-  follow-up commit adds tests covering both Blockfrost calls.
+  the URL is derived from the Blockfrost key's prefix, as upstream does.
+  Follow-up commits add tests covering both Blockfrost calls and the setting's
+  path from configuration to the clients, and stop the clients from following
+  redirects, so the key is sent to the configured host only.
 - **Workflows.** Upstream's workflows are removed: they target upstream's
   registries and runners. `.github/workflows/fork-image.yaml` builds
   `indexer-standalone` for linux/amd64 and linux/arm64 and, on a push to this
   branch, publishes `ghcr.io/demeter-run/midnight-indexer:<short sha>`. On a
-  pull request it builds without pushing and runs the `spo-indexer` tests.
+  pull request it builds without pushing and runs the `spo-indexer` and
+  `indexer-standalone` tests.
 
 ## Moving to a new upstream tag
 
@@ -32,5 +35,6 @@ This branch tracks the upstream release tag **`v4.4.101`** of
    `rust-toolchain.toml`, and `CARGO_AUDITABLE_VERSION` and
    `CARGO_CHEF_VERSION` from the tag's `build-indexer-images.yaml`.
 5. Update the tag named at the top of this file, run
-   `cargo test -p spo-indexer --features standalone`, and open a pull request
+   `cargo test -p spo-indexer -p indexer-standalone --features standalone`, and
+   open a pull request
    from the new branch for review.
