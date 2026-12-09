@@ -111,31 +111,15 @@ where
         network_id: NetworkId,
         caught_up: Arc<AtomicBool>,
     ) -> Result<(), Self::Error> {
-        let Config {
-            address,
-            port,
-            request_body_limit,
-            max_complexity,
-            max_depth,
-            subscription_config,
-            quota_config,
-            contract_state_cache_config,
-            wallet_operations,
-        } = self.config;
+        let Config { address, port, .. } = self.config;
 
-        let app = make_app(
+        let app = make_app_from_config(
+            self.config,
             caught_up,
             network_id,
             self.storage,
             self.subscriber,
             self.ledger_query_limiter,
-            request_body_limit as usize,
-            max_complexity,
-            max_depth,
-            subscription_config,
-            quota_config,
-            contract_state_cache_config,
-            wallet_operations,
         );
 
         let listener = TcpListener::bind((address, port))
@@ -287,6 +271,47 @@ impl Default for Metrics {
             wallets_connected: gauge!("indexer_wallets_connected"),
         }
     }
+}
+
+/// Build the app [AxumApi::serve] serves from the API's configuration.
+fn make_app_from_config<S, B>(
+    config: Config,
+    caught_up: Arc<AtomicBool>,
+    network_id: NetworkId,
+    storage: S,
+    subscriber: B,
+    ledger_query_limiter: LedgerQueryLimiter,
+) -> Router
+where
+    S: Storage,
+    B: Subscriber,
+{
+    let Config {
+        address: _,
+        port: _,
+        request_body_limit,
+        max_complexity,
+        max_depth,
+        subscription_config,
+        quota_config,
+        contract_state_cache_config,
+        wallet_operations,
+    } = config;
+
+    make_app(
+        caught_up,
+        network_id,
+        storage,
+        subscriber,
+        ledger_query_limiter,
+        request_body_limit as usize,
+        max_complexity,
+        max_depth,
+        subscription_config,
+        quota_config,
+        contract_state_cache_config,
+        wallet_operations,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,8 +725,10 @@ mod tests {
     use crate::{
         domain::storage::NoopStorage,
         infra::api::{
-            Config, ledger_query_limit::LedgerQueryLimiter, make_app, redirect_api_to_latest,
-            v4::wallet_operations::OPERATION_DISABLED,
+            Config,
+            ledger_query_limit::LedgerQueryLimiter,
+            make_app_from_config, redirect_api_to_latest,
+            v4::wallet_operations::{MESSAGE, OPERATION_DISABLED},
         },
     };
     use axum::{
@@ -758,24 +785,19 @@ mod tests {
         serde_json::from_value(config).expect("API config is valid")
     }
 
-    /// POSTs `connect` to the app the server builds from `config`, and returns its first error.
-    async fn connect(config: Config) -> Value {
-        let mut app = make_app(
+    const CONNECT: &str = r#"mutation { connect(viewingKey: "not-a-viewing-key") }"#;
+
+    /// POSTs `query` to the app the server builds from `config`, and returns the response body.
+    async fn post(config: Config, query: &str) -> Value {
+        let mut app = make_app_from_config(
+            config,
             Arc::new(AtomicBool::new(true)),
             NetworkId::try_from("undeployed").expect("network ID is valid"),
             NoopStorage,
             NoopSubscriber,
             LedgerQueryLimiter::new(NonZeroUsize::MIN),
-            config.request_body_limit as usize,
-            config.max_complexity,
-            config.max_depth,
-            config.subscription_config,
-            config.quota_config,
-            config.contract_state_cache_config,
-            config.wallet_operations,
         );
 
-        let query = r#"mutation { connect(viewingKey: "not-a-viewing-key") }"#;
         let request = http::Request::post("/api/v4/graphql")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(json!({ "query": query }).to_string()))
@@ -788,19 +810,25 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body is readable");
-        let body = serde_json::from_slice::<Value>(&body).expect("body is JSON");
-        body["errors"][0].clone()
+        serde_json::from_slice::<Value>(&body).expect("body is JSON")
     }
 
     /// The setting reaches the schema the server builds, and is on unless configured.
+    /// Disabled, the guard refuses before validation with exactly one error.
     #[tokio::test]
     async fn test_wallet_operations_setting_reaches_schema() {
-        let error = connect(config(Some(false))).await;
-        assert_eq!(error["extensions"]["code"], OPERATION_DISABLED, "{error}");
+        let refused = json!({
+            "data": null,
+            "errors": [{ "message": MESSAGE, "extensions": { "code": OPERATION_DISABLED } }],
+        });
+        for query in [CONNECT, "mutation { connect }"] {
+            let body = post(config(Some(false)), query).await;
+            assert_eq!(body, refused, "{query}");
+        }
 
         for config in [config(Some(true)), config(None)] {
             assert!(config.wallet_operations);
-            let error = connect(config).await;
+            let error = post(config, CONNECT).await["errors"][0].clone();
             let message = error["message"].as_str().unwrap_or_default();
             assert!(message.starts_with("invalid viewing key"), "{error}");
         }
