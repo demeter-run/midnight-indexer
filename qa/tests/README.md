@@ -323,7 +323,7 @@ moth-wallet's sync engine, which restores a wallet's own state from
 `~/.moth/sync/<network>/` and catches up in seconds:
 
 ```bash
-TX_BACKEND=moth NODE_TAG=2.1.101 INDEXER_TAG=<tag> NODE_TOOLKIT_TAG=2.1.101 \
+TX_BACKEND=moth NODE_TAG=2.1.300 INDEXER_TAG=<tag> NODE_TOOLKIT_TAG=2.1.300 \
   TARGET_ENV=undeployed bun run test:e2e
 ```
 

@@ -51,7 +51,7 @@
 //! Docker, plus these images (see `NODE_VERSIONS` and the `*_TAG` overrides):
 //!
 //! - `midnight-node:1.0.400` -- ledger-8 chain-spec source.
-//! - `midnight-node:2.1.101` + matching toolkit -- the migration node.
+//! - `midnight-node:2.1.300` + matching toolkit -- the migration node.
 //! - `midnight-node-toolkit:1.0.400` -- ledger-8 toolkit for the pre-fork contract deploy
 //!   (`FROM_TOOLKIT_TAG`, paired with `FROM_NODE_TAG` unless overridden).
 //!
@@ -862,6 +862,10 @@ async fn hardfork_8_to_9_crossing() -> anyhow::Result<()> {
         "CHAIN=/chainspec/chainspec.json",
         "-e",
         "SIDECHAIN_BLOCK_BENEFICIARY=04bcf7ad3be7a5c790460be82a713af570f22e0f801f6659ab8e84a52be6969e",
+        // From 2.1.300 on, the node takes no ledger-8 transaction into its pool without this, so
+        // the pre-fork deploy would be refused.
+        "-e",
+        "MIDNIGHT_LEDGER_8_OFFCHAIN_TRANSACTIONS=1",
         "-v",
         &format!("{}:/chainspec/chainspec.json", chainspec_path.display()),
         &format!("{registry}/midnight-node:{to_node}"),

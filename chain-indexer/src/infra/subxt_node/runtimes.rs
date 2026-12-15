@@ -14,7 +14,7 @@
 mod v0_22_0;
 mod v1_0_300;
 mod v2_0_0;
-mod v2_1_100;
+mod v2_1_300;
 
 // To see how this is generated, look in build.rs
 include!(concat!(env!("OUT_DIR"), "/generated_runtime.rs"));
@@ -148,7 +148,7 @@ pub async fn decode_block_details(
             v2_0_0::make_block_details(authorities, client, block, extrinsics, events).await
         }
         NodeVersion::V2_1 => {
-            v2_1_100::make_block_details(authorities, client, block, extrinsics, events).await
+            v2_1_300::make_block_details(authorities, client, block, extrinsics, events).await
         }
     }
 }
@@ -198,7 +198,7 @@ pub async fn fetch_authorities(
         NodeVersion::V0_22 => v0_22_0::fetch_authorities(block).await,
         NodeVersion::V1_0 => v1_0_300::fetch_authorities(block).await,
         NodeVersion::V2_0 => v2_0_0::fetch_authorities(block).await,
-        NodeVersion::V2_1 => v2_1_100::fetch_authorities(block).await,
+        NodeVersion::V2_1 => v2_1_300::fetch_authorities(block).await,
     }
 }
 
@@ -208,7 +208,7 @@ pub fn decode_slot(slot: &[u8], node_version: NodeVersion) -> Result<u64, SubxtN
         NodeVersion::V0_22 => v0_22_0::decode_slot(slot),
         NodeVersion::V1_0 => v1_0_300::decode_slot(slot),
         NodeVersion::V2_0 => v2_0_0::decode_slot(slot),
-        NodeVersion::V2_1 => v2_1_100::decode_slot(slot),
+        NodeVersion::V2_1 => v2_1_300::decode_slot(slot),
     }
 }
 
@@ -221,7 +221,7 @@ pub async fn get_d_parameter(
         NodeVersion::V0_22 => v0_22_0::get_d_parameter(block).await,
         NodeVersion::V1_0 => v1_0_300::get_d_parameter(block).await,
         NodeVersion::V2_0 => v2_0_0::get_d_parameter(block).await,
-        NodeVersion::V2_1 => v2_1_100::get_d_parameter(block).await,
+        NodeVersion::V2_1 => v2_1_300::get_d_parameter(block).await,
     }
 }
 
@@ -236,7 +236,7 @@ pub async fn fetch_genesis_cnight_registrations(
         NodeVersion::V0_22 => v0_22_0::fetch_genesis_cnight_registrations(block).await,
         NodeVersion::V1_0 => v1_0_300::fetch_genesis_cnight_registrations(block).await,
         NodeVersion::V2_0 => v2_0_0::fetch_genesis_cnight_registrations(block).await,
-        NodeVersion::V2_1 => v2_1_100::fetch_genesis_cnight_registrations(block).await,
+        NodeVersion::V2_1 => v2_1_300::fetch_genesis_cnight_registrations(block).await,
     }
 }
 
@@ -249,7 +249,7 @@ pub async fn get_terms_and_conditions(
         NodeVersion::V0_22 => v0_22_0::get_terms_and_conditions(block).await,
         NodeVersion::V1_0 => v1_0_300::get_terms_and_conditions(block).await,
         NodeVersion::V2_0 => v2_0_0::get_terms_and_conditions(block).await,
-        NodeVersion::V2_1 => v2_1_100::get_terms_and_conditions(block).await,
+        NodeVersion::V2_1 => v2_1_300::get_terms_and_conditions(block).await,
     }
 }
 
@@ -444,6 +444,19 @@ mod tests {
         extrinsics: Vec<Vec<u8>>,
         events: Vec<u8>,
     ) -> Result<BlockDetails, SubxtNodeError> {
+        let client = offline_client(metadata_dir, spec_version)
+            .at_block(block.height)
+            .unwrap();
+        let node_version = ProtocolVersion::try_from(spec_version)
+            .unwrap()
+            .node_version();
+
+        decode_block_details(&mut None, node_version, &client, block, extrinsics, events).await
+    }
+
+    /// A client for a chain that runs the runtime with the committed metadata in the given directory
+    /// from genesis on.
+    fn offline_client(metadata_dir: &str, spec_version: u32) -> OfflineClient<SubstrateConfig> {
         let config = SubstrateConfig::builder()
             .set_metadata_for_spec_versions([(spec_version, metadata(metadata_dir).into())])
             .set_spec_version_for_block_ranges([SpecVersionForRange {
@@ -452,14 +465,7 @@ mod tests {
                 transaction_version: 1,
             }])
             .build();
-        let client = OfflineClient::new_with_config(config)
-            .at_block(block.height)
-            .unwrap();
-        let node_version = ProtocolVersion::try_from(spec_version)
-            .unwrap()
-            .node_version();
-
-        decode_block_details(&mut None, node_version, &client, block, extrinsics, events).await
+        OfflineClient::new_with_config(config)
     }
 
     fn metadata(metadata_dir: &str) -> Metadata {
@@ -622,6 +628,23 @@ mod tests {
         );
     }
 
+    // Recorded from the chain in `.node/2.1.300`.
+    #[tokio::test]
+    async fn midnight_transaction_block_of_runtime_2_1_300() {
+        let details = decode("undeployed-6", "2.1.300").await.unwrap();
+        assert_eq!(
+            summary(&details),
+            [
+                "timestamp Some(1797339222009)",
+                "R 3643 6d69646e..b3865801 ApplyExtrinsic(4) fully d0f006fc",
+                "registrations: 2",
+                "registrations first: (ApplyExtrinsic(1), 1, Registration { cardano_stake_key: 53a8fd52…, dust_address: 02cc3fb2… })",
+                "registrations last: (ApplyExtrinsic(1), 2, MappingAdded { cardano_stake_key: 53a8fd52…, dust_address: 02cc3fb2…, utxo_id: 05000000…, utxo_index: 1 })",
+                "bridge events: 0",
+            ]
+        );
+    }
+
     /// The hash recorded on chain for a transaction, and the one computed from the bytes at
     /// genesis, is the one the indexer's ledger computes, so the two can be compared.
     #[tokio::test(flavor = "multi_thread")]
@@ -629,24 +652,29 @@ mod tests {
         let _ledger_db = init_ledger_db().await?;
 
         let mut checked = 0;
-        for name in ["devnet-0", "devnet-2", "devnet-8464"] {
-            let details = decode(name, "1.0.400").await?;
+        for (name, metadata_dir, ledger_version) in [
+            ("devnet-0", "1.0.400", LedgerVersion::V8),
+            ("devnet-2", "1.0.400", LedgerVersion::V8),
+            ("devnet-8464", "1.0.400", LedgerVersion::V8),
+            ("undeployed-6", "2.1.300", LedgerVersion::V9),
+        ] {
+            let details = decode(name, metadata_dir).await?;
             for (_, transaction, outcome) in details.transactions {
                 use Transaction::*;
 
                 let hash = match transaction {
                     Regular(bytes) => {
-                        ledger::Transaction::deserialize(&bytes, LedgerVersion::V8)?.hash()
+                        ledger::Transaction::deserialize(&bytes, ledger_version)?.hash()
                     }
                     System(bytes) => {
-                        ledger::SystemTransaction::deserialize(&bytes, LedgerVersion::V8)?.hash()
+                        ledger::SystemTransaction::deserialize(&bytes, ledger_version)?.hash()
                     }
                 };
                 assert_eq!(outcome?.tx_hash(), hash, "{name}");
                 checked += 1;
             }
         }
-        assert_eq!(checked, 28);
+        assert_eq!(checked, 29);
 
         Ok(())
     }
@@ -895,12 +923,20 @@ mod tests {
         }
     }
 
-    const RUNTIMES: [(&str, u32); 5] = [
+    /// The 2.1 runtimes, which `v2_1_300` decodes.
+    const RUNTIMES_2_1: [(&str, u32); 3] = [
+        ("2.1.0-rc.4", 2_001_000),
+        ("2.1.101", 2_001_100),
+        ("2.1.300", 2_001_300),
+    ];
+
+    const RUNTIMES: [(&str, u32); 6] = [
         ("0.22.0", 22_000),
         ("1.0.400", 1_000_300),
         ("2.0.0-rc.4", 2_000_000),
         ("2.1.0-rc.4", 2_001_000),
         ("2.1.101", 2_001_100),
+        ("2.1.300", 2_001_300),
     ];
 
     /// `STATE_KEY_STORAGE_KEY` against the statically typed `Midnight::StateKey` address of every
@@ -936,14 +972,44 @@ mod tests {
             "2.0.0-rc.4",
             2_000_000,
         );
-        assert_typed_storage_address_matches(
-            runtime_2_1_100::storage().midnight().state_key(),
-            &STATE_KEY_STORAGE_KEY,
-            &state_key,
-            |value| value,
-            "2.1.101",
-            2_001_100,
-        );
+        for (dir, spec_version) in RUNTIMES_2_1 {
+            assert_typed_storage_address_matches(
+                runtime_2_1_300::storage().midnight().state_key(),
+                &STATE_KEY_STORAGE_KEY,
+                &state_key,
+                |value| value,
+                dir,
+                spec_version,
+            );
+        }
+    }
+
+    /// One module decodes every 2.1 runtime, so each of them must accept the storage addresses and
+    /// runtime API calls the module reads through, which carry hashes of the 2.1.300 types.
+    #[test]
+    fn typed_reads_of_runtime_2_1_300_validate_against_every_2_1_runtime() {
+        for (dir, spec_version) in RUNTIMES_2_1 {
+            let client = offline_client(dir, spec_version).at_block(0_u64).unwrap();
+
+            let storage = client.storage();
+            let authorities = runtime_2_1_300::storage().aura().authorities();
+            storage
+                .validate(&authorities)
+                .unwrap_or_else(|error| panic!("{dir}: authorities: {error}"));
+            let mapping = runtime_2_1_300::storage().c_night_observation().mapping();
+            storage
+                .validate(&mapping)
+                .unwrap_or_else(|error| panic!("{dir}: cNIGHT mapping: {error}"));
+
+            let runtime_apis = client.runtime_apis();
+            let system_parameters = runtime_2_1_300::runtime_apis().system_parameters_api();
+            runtime_apis
+                .validate(system_parameters.get_d_parameter())
+                .unwrap_or_else(|error| panic!("{dir}: D-Parameter: {error}"));
+            runtime_apis
+                .validate(system_parameters.get_terms_and_conditions())
+                .unwrap_or_else(|error| panic!("{dir}: terms and conditions: {error}"));
+        }
     }
 
     /// Check a storage key read raw against a runtime's statically typed plain storage address:
@@ -978,15 +1044,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{context}: {error}"));
         assert_eq!(&into_value(decoded), value, "{context}");
 
-        let config = SubstrateConfig::builder()
-            .set_metadata_for_spec_versions([(spec_version, metadata.into())])
-            .set_spec_version_for_block_ranges([SpecVersionForRange {
-                block_range: 0..u64::MAX,
-                spec_version,
-                transaction_version: 1,
-            }])
-            .build();
-        let client = OfflineClient::new_with_config(config)
+        let client = offline_client(metadata_dir, spec_version)
             .at_block(0_u64)
             .unwrap();
         let storage = client.storage();
