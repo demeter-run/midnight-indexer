@@ -29,7 +29,10 @@ This branch tracks the upstream release tag **`v4.4.200-rc.1`** of
 - **Node 2.1.300.** Upstream's tag supports nodes up to 2.1.101. This branch
   moves the 2.1 line of `NODE_VERSIONS` to 2.1.300, whose runtime
   (`spec_version` 2001300) adds the `Midnight.set_max_transaction_nodes` call;
-  `runtimes/v2_1_300.rs` replaces `v2_1_100.rs` and decodes every 2.1 runtime.
+  `runtimes/v2_1_300.rs` replaces `v2_1_100.rs` and decodes runtimes 2001100 and
+  2001300. Blocks of 2001000, the runtime of the 2.1.0 pre-releases, go to it
+  too, but one with a cNIGHT system transaction event does not decode, as with
+  `v2_1_100.rs` before.
   The ledger crates move to the versions that node builds with:
   `midnight-storage-core` 1.2.5, `midnight-ledger-v9` 1.0.2,
   `midnight-storage` 3.1.0 and `midnight-transient-crypto` 2.2.1 and 3.1.1. The
@@ -74,6 +77,16 @@ its history, and the next merge starts from this one.
    ```
 
    Use nextest: the ledger DB tests need a process each.
-7. Check that a database written by the image in use resumes on the new one,
+7. Run the two end-to-end suites, which need Docker and which `fork-image.yaml`
+   does not run. They alone compare the state the ledger crates derive with a
+   real node's, block by block:
+
+   ```bash
+   cargo build --features standalone -p indexer-standalone
+   cargo nextest run --features standalone -p indexer-tests native_e2e
+   cargo build --release --features standalone -p indexer-standalone
+   cargo nextest run --features standalone -p indexer-tests --run-ignored all hardfork
+   ```
+8. Check that a database written by the image in use resumes on the new one,
    and open a pull request against `demeter-4.4`. Merge it with a merge commit,
    not a squash, which would lose the link to the tag.

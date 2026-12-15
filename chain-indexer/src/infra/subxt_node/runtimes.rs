@@ -923,7 +923,9 @@ mod tests {
         }
     }
 
-    /// The 2.1 runtimes, which `v2_1_300` decodes.
+    /// The 2.1 runtimes, whose blocks go to `v2_1_300`. It decodes 2001100 and 2001300 in full. In
+    /// 2001000, the runtime of the 2.1.0 pre-releases, `CNightObservation::SystemTransactionApplied`
+    /// lacks a field, so a block with that event does not decode.
     const RUNTIMES_2_1: [(&str, u32); 3] = [
         ("2.1.0-rc.4", 2_001_000),
         ("2.1.101", 2_001_100),

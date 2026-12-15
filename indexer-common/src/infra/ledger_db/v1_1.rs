@@ -964,10 +964,10 @@ fn assert_batch_update_sets_root_counts(db: &mut LedgerDb) {
 }
 
 // In-lining is bounded by size, not depth, so a stored node can nest in-lined children deeper than
-// `OnDiskObject`'s bounded decoder allows. Every read of a node must still return it. Shared by
-// both suites, like `assert_get_root_count_reads_stored_count`.
+// `OnDiskObject`'s bounded decoder allows. Stores such a node under the given key and returns its
+// encoding.
 #[cfg(test)]
-fn assert_deep_in_lined_node_reads_back(db: &mut LedgerDb) {
+fn insert_deep_in_lined_node(db: &mut LedgerDb, key: &ArenaHash<DefaultHasher>) -> Vec<u8> {
     const DEPTH: usize = 150;
 
     // In `OnDiskObject`'s encoding, with compact lengths: a node without data and with one child,
@@ -981,9 +981,17 @@ fn assert_deep_in_lined_node_reads_back(db: &mut LedgerDb) {
     );
     let object = OnDiskObject::<DefaultHasher>::deserialize_stored(&mut bytes.as_slice())
         .expect("an OnDiskObject");
-
-    let key = arena_hash([0xcc; 32]);
     db.insert_node(key.clone(), object);
+
+    bytes
+}
+
+// Every read of a node must return one too deep for the bounded decoder; the pinning walk has its
+// own test. Shared by both suites, like `assert_get_root_count_reads_stored_count`.
+#[cfg(test)]
+fn assert_deep_in_lined_node_reads_back(db: &mut LedgerDb) {
+    let key = arena_hash([0xcc; 32]);
+    let bytes = insert_deep_in_lined_node(db, &key);
 
     let (_, batch_node) = db
         .batch_get_nodes([key.clone()].into_iter())

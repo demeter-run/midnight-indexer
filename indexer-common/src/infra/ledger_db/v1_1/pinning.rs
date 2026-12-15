@@ -838,7 +838,7 @@ mod tests {
     use super::{
         LedgerDb, PIN_BATCH_ROOTS, PIN_READ_SIZE, PINNED, Queue, queue, reset_pinned, take_queued,
     };
-    use crate::infra::ledger_db::v1_1::persist_nodes;
+    use crate::infra::ledger_db::v1_1::{arena_hash, insert_deep_in_lined_node, persist_nodes};
     use midnight_storage_core_v1::{
         Storage, arena::Sp, db::DB, db::Update::DeleteNode, storable::SMALL_OBJECT_LIMIT,
     };
@@ -1465,12 +1465,24 @@ mod tests {
         assert!(!unset.contains(&key(1)), "none before a limit is set");
     }
 
+    // The walk reads nodes too deep for `OnDiskObject`'s bounded decoder, as the first start on an
+    // existing database can meet one. Shared by both suites.
+    fn assert_pins_deep_in_lined_node(db: &mut LedgerDb) {
+        let key = arena_hash([0xcd; 32]);
+        insert_deep_in_lined_node(db, &key);
+
+        let pinned = db.pin_reachable(HashSet::from([key.clone()]), &|| false);
+        assert_eq!(pinned.nodes, 1);
+        assert_eq!(db.pinned(&key), Some(true));
+    }
+
     #[cfg(feature = "standalone")]
     mod sqlite {
         use super::{
             assert_bounded_gc_keeps_nodes_pinned_between_passes, assert_gc_keeps_pinned_nodes,
             assert_pinning_crosses_batches, assert_pinning_on_write,
             assert_pinning_on_write_batches, assert_pinning_resumes_after_committed_batches,
+            assert_pins_deep_in_lined_node,
         };
         use crate::infra::ledger_db::v1_1::{LedgerDb, sqlite_tests::setup_pool};
         use midnight_storage_core_v1::Storage;
@@ -1535,6 +1547,15 @@ mod tests {
             assert_pinning_on_write_batches(&mut db);
             Ok(())
         }
+
+        // See `assert_pins_deep_in_lined_node`.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pins_deep_in_lined_node() -> Result<(), Box<dyn StdError>> {
+            let pool = setup_pool().await?;
+            let mut db = LedgerDb::new(pool);
+            assert_pins_deep_in_lined_node(&mut db);
+            Ok(())
+        }
     }
 
     #[cfg(feature = "cloud")]
@@ -1543,6 +1564,7 @@ mod tests {
             assert_bounded_gc_keeps_nodes_pinned_between_passes, assert_gc_keeps_pinned_nodes,
             assert_pinning_crosses_batches, assert_pinning_on_write,
             assert_pinning_on_write_batches, assert_pinning_resumes_after_committed_batches,
+            assert_pins_deep_in_lined_node,
         };
         use crate::infra::ledger_db::v1_1::{LedgerDb, postgres_tests::setup_pool};
         use midnight_storage_core_v1::Storage;
@@ -1605,6 +1627,15 @@ mod tests {
             let (_container, pool) = setup_pool().await?;
             let mut db = LedgerDb::new(pool);
             assert_pinning_on_write_batches(&mut db);
+            Ok(())
+        }
+
+        // See `assert_pins_deep_in_lined_node`.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pins_deep_in_lined_node() -> Result<(), Box<dyn StdError>> {
+            let (_container, pool) = setup_pool().await?;
+            let mut db = LedgerDb::new(pool);
+            assert_pins_deep_in_lined_node(&mut db);
             Ok(())
         }
     }
