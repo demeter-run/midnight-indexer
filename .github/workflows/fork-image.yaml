@@ -3,7 +3,7 @@ name: fork-image
 # Builds the indexer-standalone image natively for linux/amd64 and linux/arm64.
 # A push to demeter-4.4 publishes ghcr.io/demeter-run/midnight-indexer:<short sha>
 # as one multi-arch manifest; a pull request builds both images without pushing
-# and runs the indexer-api, spo-indexer and indexer-standalone tests.
+# and runs the tests.
 
 on:
   push:
@@ -32,6 +32,9 @@ jobs:
   test:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      # Line tables keep backtraces readable and fit the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,8 +44,16 @@ jobs:
       - name: Install Rust from rust-toolchain.toml
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
 
-      - name: Test indexer-api, spo-indexer and indexer-standalone
-        run: cargo test -p indexer-api -p spo-indexer -p indexer-standalone --features standalone --locked
+      - name: Install nextest
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: nextest
+
+      # nextest runs each test in its own process, which the ledger DB tests rely on.
+      - name: Test
+        run: >-
+          cargo nextest run --features standalone --locked
+          -p indexer-common -p chain-indexer -p indexer-api -p spo-indexer -p wallet-indexer -p indexer-standalone
 
   image:
     name: image (${{ matrix.arch }})
@@ -98,6 +109,7 @@ jobs:
             RUST_VERSION=${{ env.RUST_VERSION }}
             CARGO_AUDITABLE_VERSION=${{ env.CARGO_AUDITABLE_VERSION }}
             CARGO_CHEF_VERSION=${{ env.CARGO_CHEF_VERSION }}
+            MIDNIGHT_INDEXER_GIT_SHA=${{ github.sha }}
           cache-from: type=gha,scope=indexer-standalone-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=indexer-standalone-${{ matrix.arch }}
 

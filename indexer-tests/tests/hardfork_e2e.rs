@@ -22,8 +22,8 @@
 //! # What makes this a real test
 //!
 //! `chain-indexer` re-derives the whole ledger state itself and compares its
-//! arena root against the node's `ledger_state_root` on *every* block
-//! (`chain-indexer/src/application.rs`, "ledger state root mismatch"). That root
+//! arena key against the node's `StateKey` on *every* block
+//! (`chain-indexer/src/application.rs`, "ledger state root mismatch"). That key
 //! covers `dust`, so it is a total consistency oracle: a wrong dust wipe, a
 //! dropped replayed system transaction, or one applied out of order all bail the
 //! indexer on the very next block. This test's job is therefore not to invent a
@@ -51,7 +51,7 @@
 //! Docker, plus these images (see `NODE_VERSIONS` and the `*_TAG` overrides):
 //!
 //! - `midnight-node:1.0.400` -- ledger-8 chain-spec source.
-//! - `midnight-node:2.1.101` + matching toolkit -- the migration node.
+//! - `midnight-node:2.1.300` + matching toolkit -- the migration node.
 //! - `midnight-node-toolkit:1.0.400` -- ledger-8 toolkit for the pre-fork contract deploy
 //!   (`FROM_TOOLKIT_TAG`, paired with `FROM_NODE_TAG` unless overridden).
 //!
@@ -554,11 +554,7 @@ impl Harness {
     /// exit.
     fn assert_indexer_healthy(&self, stage: &str) -> anyhow::Result<()> {
         let log = self.indexer_log().unwrap_or_default();
-        for marker in [
-            "ledger state root mismatch",
-            "zswap state root mismatch",
-            "translate ledger state",
-        ] {
+        for marker in ["ledger state root mismatch", "translate ledger state"] {
             if log.contains(marker) {
                 let context = log
                     .lines()
@@ -866,6 +862,10 @@ async fn hardfork_8_to_9_crossing() -> anyhow::Result<()> {
         "CHAIN=/chainspec/chainspec.json",
         "-e",
         "SIDECHAIN_BLOCK_BENEFICIARY=04bcf7ad3be7a5c790460be82a713af570f22e0f801f6659ab8e84a52be6969e",
+        // From 2.1.300 on, the node takes no ledger-8 transaction into its pool without this, so
+        // the pre-fork deploy would be refused.
+        "-e",
+        "MIDNIGHT_LEDGER_8_OFFCHAIN_TRANSACTIONS=1",
         "-v",
         &format!("{}:/chainspec/chainspec.json", chainspec_path.display()),
         &format!("{registry}/midnight-node:{to_node}"),

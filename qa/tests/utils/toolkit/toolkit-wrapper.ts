@@ -19,9 +19,20 @@ import { retry } from '../retry-helper';
 import log from '@utils/logging/logger';
 import { env } from '../../environment/model';
 import { GenericContainer, StartedTestContainer } from 'testcontainers';
-import { getContractDeploymentHashes, resolveBlockHash } from '../../tests/e2e/test-utils';
+import {
+  awaitIndexedTx,
+  getContractDeploymentHashes,
+  resolveBlockHash,
+} from '../../tests/e2e/test-utils';
 import { ensureToolkitCachePostgres } from './toolkit-cache';
-import { closeMothWallets, generateSingleTxViaMoth } from '../moth/moth-backend';
+import {
+  closeMothWallets,
+  generateSingleTxViaMoth,
+  getDustBalanceViaMoth,
+  showPrivateWalletStateViaMoth,
+  showPublicWalletStateViaMoth,
+} from '../moth/moth-backend';
+import { mothHandlesContracts } from '../moth/ledger';
 import {
   callCircuitViaMoth,
   closeMothContractContexts,
@@ -458,7 +469,7 @@ class ToolkitWrapper {
     log.debug(`Toolkit ZK cache       : ${zkCacheDir}`);
 
     this.container = new GenericContainer(
-      `ghcr.io/midnight-ntwrk/midnight-node-toolkit:${this.config.nodeToolkitTag}`,
+      `ghcr.io/midnightntwrk/midnight-node-toolkit:${this.config.nodeToolkitTag}`,
     )
       .withName(this.config.containerName)
       .withNetworkMode('host')
@@ -505,6 +516,27 @@ class ToolkitWrapper {
       delayMs: 2_000,
       retryLabel: 'start toolkit container',
     });
+  }
+
+  /**
+   * Whether contract actions go through moth on this run: TX_BACKEND=moth on a
+   * ledger-9 chain. moth's contract path is midnight-js 5, whose current era is
+   * ledger 9 (`utils/moth/ledger.ts` has the reasoning), so on a ledger-8 chain
+   * the toolkit builds them. The moth suites never start the container (it
+   * would idle for the whole run on ledger 9), so it is started here on first
+   * use instead.
+   */
+  private async mothBuildsContracts(): Promise<boolean> {
+    if (env.getTxBackend() !== 'moth') return false;
+    if (await mothHandlesContracts()) return true;
+    if (!this.startedContainer) {
+      log.info(
+        'moth cannot build contract transactions on a ledger-8 chain; ' +
+          'starting the toolkit container for them',
+      );
+      await this.start();
+    }
+    return false;
   }
 
   async stop() {
@@ -718,6 +750,13 @@ class ToolkitWrapper {
    * @throws Error if the container is not started or if the show-wallet command fails.
    */
   async showPrivateWalletState(walletSeed: string): Promise<PrivateWalletState> {
+    // When TX_BACKEND=moth, read the state from moth's synced wallet. The
+    // toolkit replays the whole chain before printing it, which never finishes
+    // on a deployed chain; moth restores from its warmed cache.
+    if (env.getTxBackend() === 'moth') {
+      return showPrivateWalletStateViaMoth(walletSeed);
+    }
+
     return (await this.executeShowWallet(
       '--seed',
       walletSeed,
@@ -731,11 +770,27 @@ class ToolkitWrapper {
    * This method queries the public wallet state for the specified address.
    *
    * @param walletAddress - The wallet address to query public wallet state for (required)
+   * @param walletSeed - The seed that owns `walletAddress`. Required when TX_BACKEND=moth,
+   *                     since moth opens wallets by seed; ignored by the toolkit backend.
    *
    * @returns A promise that resolves to the public wallet state object.
    * @throws Error if the container is not started or if the show-wallet command fails.
    */
-  async showPublicWalletState(walletAddress: string): Promise<PublicWalletState> {
+  async showPublicWalletState(
+    walletAddress: string,
+    walletSeed?: string,
+  ): Promise<PublicWalletState> {
+    // When TX_BACKEND=moth, read the state from moth's synced wallet, for the
+    // same reason as showPrivateWalletState.
+    if (env.getTxBackend() === 'moth') {
+      if (!walletSeed) {
+        throw new Error(
+          'showPublicWalletState needs the seed that owns the address when TX_BACKEND=moth.',
+        );
+      }
+      return showPublicWalletStateViaMoth(walletSeed, walletAddress);
+    }
+
     return (await this.executeShowWallet(
       '--address',
       walletAddress,
@@ -758,6 +813,13 @@ class ToolkitWrapper {
    * @throws Error if the container is not started or if the dust-balance command fails.
    */
   async getDustBalance(walletSeed: string): Promise<DustBalance> {
+    // When TX_BACKEND=moth, read the balance from moth's synced wallet. The
+    // toolkit replays the whole chain from genesis per call, which never
+    // finishes on a deployed chain; moth restores from its warmed cache.
+    if (env.getTxBackend() === 'moth') {
+      return getDustBalanceViaMoth(walletSeed);
+    }
+
     if (!this.startedContainer) {
       throw new Error('Container is not started. Call start() first.');
     }
@@ -983,24 +1045,17 @@ class ToolkitWrapper {
       );
     }
 
-    // When TX_BACKEND=moth, call the circuit through midnight-js. `callKey` is
-    // the circuit name either way — the committed counter contract exposes
-    // `increment`, which is this method's default.
-    if (env.getTxBackend() === 'moth') {
+    // When moth builds contract actions, call the circuit through midnight-js.
+    // `callKey` is the circuit name either way — the committed counter contract
+    // exposes `increment`, which is this method's default.
+    if (await this.mothBuildsContracts()) {
       const seed = fundingSeed ?? DEFAULT_FUNDING_SEED;
       const txHash = await callCircuitViaMoth(
         seed,
         deploymentResult['contract-address-untagged'],
         callKey,
       );
-      const result: ToolkitTransactionResult = {
-        txHash,
-        blockHash: '',
-        status: 'sent',
-        rawOutput: `moth/midnight-js submitted ${txHash}`,
-      };
-      await resolveBlockHash(result);
-      return result;
+      return awaitIndexedTx(txHash, `the ${callKey} call`);
     }
 
     if (!this.startedContainer) {
@@ -1063,20 +1118,13 @@ class ToolkitWrapper {
     // `newAuthoritySeed` is not used on this path: midnight-js takes a signing
     // key rather than a seed, and no assertion reads who holds the authority
     // afterwards — only that the update is indexed.
-    if (env.getTxBackend() === 'moth') {
+    if (await this.mothBuildsContracts()) {
       const seed = fundingSeed ?? DEFAULT_FUNDING_SEED;
       const txHash = await updateContractViaMoth(
         seed,
         deploymentResult['contract-address-untagged'],
       );
-      const result: ToolkitTransactionResult = {
-        txHash,
-        blockHash: '',
-        status: 'sent',
-        rawOutput: `moth/midnight-js submitted ${txHash}`,
-      };
-      await resolveBlockHash(result);
-      return result;
+      return awaitIndexedTx(txHash, 'the maintenance update');
     }
 
     if (!this.startedContainer) {
@@ -1130,7 +1178,7 @@ class ToolkitWrapper {
     // the counter committed under qa/tests/contracts, not the toolkit's
     // built-in contract-simple, so the address is the only thing the
     // assertions carry over — which is all they use.
-    if (env.getTxBackend() === 'moth') {
+    if (await this.mothBuildsContracts()) {
       const seed = fundingSeed ?? DEFAULT_FUNDING_SEED;
       const { contractAddress } = await deployContractViaMoth(seed);
       const { txHash, blockHash } = await getContractDeploymentHashes(contractAddress);
