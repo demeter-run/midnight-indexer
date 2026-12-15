@@ -781,6 +781,19 @@ mod tests {
     }
 
     #[test]
+    fn test_http_pool_config_defaults_request_timeout() {
+        let partial =
+            serde_json::from_value::<HttpPoolConfig>(serde_json::json!({ "max_idle_per_host": 2 }))
+                .expect("partial HTTP pool config is valid");
+
+        assert_eq!(partial.request_timeout, Duration::from_secs(10));
+        assert_eq!(
+            HttpPoolConfig::default().request_timeout,
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
     fn test_blockfrost_client_requires_project_id() {
         let result =
             BlockfrostClient::from_config(&config("", Some("http://localhost:3000/api/v0")));
