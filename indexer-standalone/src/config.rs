@@ -14,6 +14,7 @@
 use chain_indexer::{application as chain_app, infra::subxt_node};
 use indexer_api::{application as api_app, infra::api};
 use indexer_common::{domain::NetworkId, infra::pool, telemetry};
+use secrecy::SecretString;
 use serde::Deserialize;
 use spo_indexer::{
     application::{self as spo_app, StakeRefreshConfig},
@@ -200,14 +201,14 @@ pub struct InfraConfig {
     #[serde(rename = "api")]
     pub api_config: api::Config,
 
-    pub secret: secrecy::SecretString,
+    pub secret: SecretString,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpoNodeConfig {
     pub url: String,
     #[serde(alias = "blockfrostId")]
-    pub blockfrost_id: String,
+    pub blockfrost_id: SecretString,
     #[serde(default, alias = "blockfrostBaseUrl")]
     pub blockfrost_base_url: Option<String>,
     #[serde(with = "humantime_serde")]
@@ -221,7 +222,7 @@ impl From<SpoNodeConfig> for spo_client::Config {
     fn from(config: SpoNodeConfig) -> Self {
         Self {
             url: config.url,
-            blockfrost_id: secrecy::SecretString::from(config.blockfrost_id),
+            blockfrost_id: config.blockfrost_id,
             blockfrost_base_url: config.blockfrost_base_url,
             reconnect_max_delay: config.reconnect_max_delay,
             reconnect_max_attempts: config.reconnect_max_attempts,
@@ -253,7 +254,7 @@ mod tests {
         Figment,
         providers::{Format, Serialized, Yaml},
     };
-    use secrecy::ExposeSecret;
+    use secrecy::{ExposeSecret, SecretString};
     use spo_indexer::infra::spo_client::{self, HttpPoolConfig};
     use std::time::Duration;
 
@@ -261,7 +262,7 @@ mod tests {
     fn test_spo_node_config_keeps_blockfrost_settings() {
         let config = spo_client::Config::from(SpoNodeConfig {
             url: "ws://localhost:9944".to_owned(),
-            blockfrost_id: "mainnetABC".to_owned(),
+            blockfrost_id: SecretString::from("mainnetABC"),
             blockfrost_base_url: Some("http://localhost:3000/api/v0".to_owned()),
             reconnect_max_delay: Duration::from_secs(1),
             reconnect_max_attempts: 3,
@@ -273,6 +274,24 @@ mod tests {
             config.blockfrost_base_url.as_deref(),
             Some("http://localhost:3000/api/v0")
         );
+    }
+
+    /// The infra config is logged on startup through its `Debug` output.
+    #[test]
+    fn test_spo_node_config_debug_redacts_blockfrost_id() {
+        for field in ["blockfrost_id", "blockfrostId"] {
+            let config = Figment::new()
+                .merge(Serialized::default("url", "ws://localhost:9944"))
+                .merge(Serialized::default(field, "mainnetABC"))
+                .merge(Serialized::default("reconnect_max_delay", "1s"))
+                .merge(Serialized::default("reconnect_max_attempts", 3))
+                .extract::<SpoNodeConfig>()
+                .expect("SPO node config is valid");
+
+            assert_eq!(config.blockfrost_id.expose_secret(), "mainnetABC");
+            assert!(!format!("{config:?}").contains("mainnetABC"));
+            assert!(!format!("{config:#?}").contains("mainnetABC"));
+        }
     }
 
     /// The configuration shipped in the image switches the wallet operations off.
