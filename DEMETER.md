@@ -14,7 +14,9 @@ This branch tracks the upstream release tag **`v4.4.200-rc.1`** of
   the URL is derived from the Blockfrost key's prefix, as upstream does.
   Follow-up commits add tests covering both Blockfrost calls and the setting's
   path from configuration to the clients, and stop the clients from following
-  redirects, so the key is sent to the configured host only.
+  redirects, so the key is sent to the configured host only. A request gives up
+  after `http_pool.request_timeout` (10 seconds by default), and
+  `indexer-standalone` redacts the key in the configuration it logs on startup.
 - **Switch for the wallet operations.** `APP__INFRA__API__WALLET_OPERATIONS`
   (`infra.api.wallet_operations`) turns off `connect`, `disconnect` and
   `shieldedTransactions`, the only operations that take a viewing key, for an
