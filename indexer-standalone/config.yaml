@@ -82,6 +82,7 @@ infra:
     #   max_idle_per_host: 4
     #   idle_timeout: "30s"
     #   tcp_keepalive: "60s"
+    #   request_timeout: "10s"
 
   api:
     address: "0.0.0.0"

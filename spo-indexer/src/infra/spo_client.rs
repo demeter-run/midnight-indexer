@@ -78,6 +78,11 @@ pub struct HttpPoolConfig {
 
     #[serde(default = "default_tcp_keepalive", with = "humantime_serde")]
     pub tcp_keepalive: Duration,
+
+    /// Limit for one whole request, from connecting to the end of the response body, so
+    /// an API that accepts a connection and stalls cannot block epoch processing.
+    #[serde(default = "default_request_timeout", with = "humantime_serde")]
+    pub request_timeout: Duration,
 }
 
 fn default_max_idle_per_host() -> usize {
@@ -92,12 +97,17 @@ fn default_tcp_keepalive() -> Duration {
     Duration::from_secs(60)
 }
 
+fn default_request_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
 impl Default for HttpPoolConfig {
     fn default() -> Self {
         Self {
             max_idle_per_host: default_max_idle_per_host(),
             idle_timeout: default_idle_timeout(),
             tcp_keepalive: default_tcp_keepalive(),
+            request_timeout: default_request_timeout(),
         }
     }
 }
@@ -528,6 +538,7 @@ fn tuned_client_builder(http_pool: &HttpPoolConfig) -> ClientBuilder {
         .pool_max_idle_per_host(http_pool.max_idle_per_host)
         .pool_idle_timeout(http_pool.idle_timeout)
         .tcp_keepalive(http_pool.tcp_keepalive)
+        .timeout(http_pool.request_timeout)
 }
 
 async fn get_epoch_duration(
@@ -748,6 +759,25 @@ mod tests {
             assert!(seen.recv().unwrap().project_id.is_some());
         }
         assert!(other_seen.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_blockfrost_client_times_out_on_stalled_api() {
+        // The backlog accepts connections that nobody ever answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/api/v0", listener.local_addr().unwrap());
+
+        let mut config = config("mainnetABC", Some(&base_url));
+        config.http_pool.request_timeout = Duration::from_millis(100);
+        let client = BlockfrostClient::from_config(&config).unwrap();
+
+        let calls = async {
+            assert!(client.get_pool_metadata(POOL_ID.to_owned()).await.is_err());
+            assert!(client.get_pool_data(POOL_ID).await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(5), calls)
+            .await
+            .expect("both calls give up on their own");
     }
 
     #[test]
