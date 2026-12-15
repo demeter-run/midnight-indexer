@@ -78,9 +78,10 @@ its history, and the next merge starts from this one.
 
    Use nextest: the ledger DB tests need a process each.
 7. Run the two end-to-end suites, which need Docker and which `fork-image.yaml`
-   does not run. They alone compare the state the ledger crates derive with a
-   real node's, block by block. Set `APP__INFRA__SECRET` first, as the README
-   says:
+   does not run. They compare the state the ledger crates derive with a real
+   node's, block by block, which the suites of step 6 don't. Set
+   `APP__INFRA__SECRET` first, as the README says, and pull the node and toolkit
+   images, or the time limit of nextest can end the second suite:
 
    ```bash
    cargo build --features standalone -p indexer-standalone
@@ -88,6 +89,10 @@ its history, and the next merge starts from this one.
    cargo build --release --features standalone -p indexer-standalone
    cargo nextest run --features standalone -p indexer-tests --run-ignored all hardfork
    ```
+
+   Both use short development chains. For a live network, `docs/testing.md`
+   ("Rolling out the per-block `StateKey` guard") asks for the sync suite before
+   an image is released, and merging to this branch releases one.
 8. Check that a database written by the image in use resumes on the new one,
    and open a pull request against `demeter-4.4`. Merge it with a merge commit,
    not a squash, which would lose the link to the tag.

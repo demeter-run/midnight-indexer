@@ -986,7 +986,7 @@ mod tests {
         }
     }
 
-    /// One module decodes every 2.1 runtime, so each of them must accept the storage addresses and
+    /// One module handles every 2.1 runtime, so each of them must accept the storage addresses and
     /// runtime API calls the module reads through, which carry hashes of the 2.1.300 types.
     #[test]
     fn typed_reads_of_runtime_2_1_300_validate_against_every_2_1_runtime() {
