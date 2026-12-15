@@ -635,8 +635,8 @@ mod tests {
         assert_eq!(
             summary(&details),
             [
-                "timestamp Some(1797339222009)",
-                "R 3643 6d69646e..b3865801 ApplyExtrinsic(4) fully d0f006fc",
+                "timestamp Some(1797343002007)",
+                "R 3643 6d69646e..67f0bf08 ApplyExtrinsic(4) fully e49f26c1",
                 "registrations: 2",
                 "registrations first: (ApplyExtrinsic(1), 1, Registration { cardano_stake_key: 53a8fd52…, dust_address: 02cc3fb2… })",
                 "registrations last: (ApplyExtrinsic(1), 2, MappingAdded { cardano_stake_key: 53a8fd52…, dust_address: 02cc3fb2…, utxo_id: 05000000…, utxo_index: 1 })",
