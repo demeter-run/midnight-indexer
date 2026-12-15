@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "chain-indexer"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1367,7 +1367,6 @@ dependencies = [
  "const-hex",
  "criterion",
  "derive_more 2.1.1",
- "fake",
  "fastrace",
  "fs_extra",
  "futures",
@@ -2806,9 +2805,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3741,7 +3740,7 @@ dependencies = [
 
 [[package]]
 name = "indexer-api"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -3766,6 +3765,7 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "metrics",
+ "midnight-storage-core",
  "moka",
  "parking_lot",
  "secrecy",
@@ -3779,6 +3779,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tower",
  "tower-http 0.7.1",
  "trait-variant",
@@ -3807,6 +3808,7 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "logforth",
+ "metrics",
  "metrics-exporter-prometheus",
  "midnight-base-crypto",
  "midnight-coin-structure 2.0.2",
@@ -3841,8 +3843,11 @@ dependencies = [
  "testcontainers",
  "testcontainers-modules",
  "thiserror 2.0.21",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "trait-variant",
@@ -3852,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "indexer-standalone"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "byte-unit-serde",
@@ -3871,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "indexer-tests"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "bech32",
@@ -8084,7 +8089,7 @@ dependencies = [
 
 [[package]]
 name = "spo-indexer"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "blake2 0.11.0",
@@ -8886,6 +8891,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "time"
 version = "0.3.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9525,9 +9561,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -9659,7 +9695,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-indexer"
-version = "4.4.101"
+version = "4.4.200-rc.1"
 dependencies = [
  "anyhow",
  "async-stream",

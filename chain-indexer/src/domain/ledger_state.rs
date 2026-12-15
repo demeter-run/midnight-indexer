@@ -17,13 +17,13 @@ use crate::domain::{
     extrinsic::{Applied, Phase, divergence},
     node,
 };
-use derive_more::derive::{Deref, From};
+use derive_more::derive::Deref;
 use fastrace::trace;
 use indexer_common::domain::{
     ApplyRegularTransactionOutcome, ApplySystemTransactionOutcome, BlockHash, LedgerVersion,
     NetworkId, ProtocolVersion, SerializedContractAddress, SerializedLedgerStateKey,
     TransactionHash, TransactionResult,
-    ledger::{self, LedgerParameters, RootCountRepair},
+    ledger::{self, ArenaHash, ContractZswapIndices, LedgerParameters, Pinned, RootCountRepair},
 };
 use log::{debug, warn};
 use std::{
@@ -85,8 +85,8 @@ pub(crate) fn should_bump_first_regular_tblock(
 }
 
 /// New type for ledger state from indexer_common.
-#[derive(Debug, Clone, From, Deref)]
-pub struct LedgerState(pub indexer_common::domain::ledger::LedgerState);
+#[derive(Debug, Deref)]
+pub struct LedgerState(#[deref] ledger::LedgerState, ContractZswapIndices);
 
 impl DerefMut for LedgerState {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -98,7 +98,7 @@ impl LedgerState {
     pub fn new(network_id: NetworkId, ledger_version: LedgerVersion) -> Result<Self, Error> {
         indexer_common::domain::ledger::LedgerState::new(network_id, ledger_version)
             .map_err(Error::Create)
-            .map(Into::into)
+            .map(Self::from)
     }
 
     pub fn from_genesis(
@@ -107,7 +107,7 @@ impl LedgerState {
     ) -> Result<Self, Error> {
         indexer_common::domain::ledger::LedgerState::from_genesis(raw, ledger_version)
             .map_err(Error::Create)
-            .map(Into::into)
+            .map(Self::from)
     }
 
     pub fn load(
@@ -116,14 +116,55 @@ impl LedgerState {
     ) -> Result<Self, Error> {
         indexer_common::domain::ledger::LedgerState::load(key, ledger_version)
             .map_err(Error::Load)
-            .map(Into::into)
+            .map(Self::from)
+    }
+
+    // Wraps a ledger state with empty contract zswap indices, which read the whole commitment tree on
+    // first use. Private, so code outside this module cannot rebuild the wrapper around the state.
+    fn from(ledger_state: ledger::LedgerState) -> Self {
+        Self(ledger_state, ContractZswapIndices::default())
+    }
+
+    /// Clears the ledger state accrued in memory and loads it lazily again from `key`, its
+    /// persisted key.
+    ///
+    /// # Errors
+    /// Returns [Error::Load] if the state cannot be reloaded, e.g. mid-block or for an unknown `key`.
+    pub fn reload(self, key: &SerializedLedgerStateKey) -> Result<Self, Error> {
+        let Self(ledger_state, contract_zswap_indices) = self;
+
+        // Reloading leaves the commitment tree as it is, so its contract zswap indices still hold.
+        ledger_state
+            .reload(key)
+            .map_err(Error::Load)
+            .map(|ledger_state| Self(ledger_state, contract_zswap_indices))
     }
 
     pub fn translate(self, ledger_version: LedgerVersion) -> Result<Self, Error> {
-        self.0
+        let Self(ledger_state, contract_zswap_indices) = self;
+
+        // Translating to the same ledger version leaves the commitment tree as it is, so its contract
+        // zswap indices still hold. Another version starts new ones.
+        let contract_zswap_indices = if ledger_state.ledger_version() == ledger_version {
+            contract_zswap_indices
+        } else {
+            ContractZswapIndices::default()
+        };
+
+        ledger_state
             .translate(ledger_version)
             .map_err(Error::Translate)
-            .map(Into::into)
+            .map(|ledger_state| Self(ledger_state, contract_zswap_indices))
+    }
+
+    /// Persists the ledger state and returns it with its key.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger state cannot be persisted.
+    pub fn persist(self) -> Result<(Self, SerializedLedgerStateKey), ledger::Error> {
+        let Self(ledger_state, contract_zswap_indices) = self;
+        let (ledger_state, key) = ledger_state.persist()?;
+        Ok((Self(ledger_state, contract_zswap_indices), key))
     }
 
     /// Unpersist a previously-persisted ledger state by its serialized key.
@@ -137,24 +178,16 @@ impl LedgerState {
             .map_err(Error::Unpersist)
     }
 
-    /// The raw arena hash bytes of a serialized ledger state key, e.g. to check membership in
-    /// [Self::persisted_root_hashes].
-    pub fn root_hash_bytes(
-        key: &SerializedLedgerStateKey,
-        ledger_version: LedgerVersion,
-    ) -> Result<Vec<u8>, indexer_common::domain::ledger::Error> {
-        indexer_common::domain::ledger::LedgerState::root_hash_bytes(key, ledger_version)
-    }
-
-    /// The raw arena hash bytes of all currently persisted gc roots, fetched from the ledger DB.
-    pub fn persisted_root_hashes() -> HashSet<Vec<u8>> {
-        indexer_common::domain::ledger::LedgerState::persisted_root_hashes()
-    }
-
     /// See [`indexer_common::domain::ledger::LedgerState::repair_root_counts`].
-    pub fn repair_root_counts<'a>(
-        window: impl IntoIterator<Item = (&'a SerializedLedgerStateKey, LedgerVersion)>,
-    ) -> Result<RootCountRepair, indexer_common::domain::ledger::Error> {
+    pub fn repair_root_counts(
+        window: Vec<(SerializedLedgerStateKey, LedgerVersion)>,
+    ) -> Result<
+        (
+            RootCountRepair,
+            Vec<(SerializedLedgerStateKey, LedgerVersion)>,
+        ),
+        indexer_common::domain::ledger::Error,
+    > {
         indexer_common::domain::ledger::LedgerState::repair_root_counts(window)
     }
 
@@ -162,6 +195,19 @@ impl LedgerState {
     /// number of arena nodes culled.
     pub fn gc(bound: std::time::Duration) -> usize {
         indexer_common::domain::ledger::LedgerState::gc(bound)
+    }
+
+    /// See [`indexer_common::domain::ledger::LedgerState::pin_roots`].
+    pub(crate) fn pin_roots() -> Pinned {
+        indexer_common::domain::ledger::LedgerState::pin_roots()
+    }
+
+    /// See [`indexer_common::domain::ledger::LedgerState::pin`].
+    pub(crate) fn pin(
+        roots: impl IntoIterator<Item = ArenaHash>,
+        cancelled: impl Fn() -> bool,
+    ) -> Pinned {
+        indexer_common::domain::ledger::LedgerState::pin(roots, cancelled)
     }
 
     /// Apply the given node transactions to this ledger state and return domain transactions.
@@ -530,7 +576,8 @@ impl LedgerState {
         // `capture_contract_state_keys`.
         for contract_action in transaction.contract_actions.iter_mut() {
             let zswap_state_key = self
-                .contract_zswap_state_key(&contract_action.address)
+                .0
+                .contract_zswap_state_key(&contract_action.address, &mut self.1)
                 .map_err(|error| Error::GetContractZswapStateKey(transaction.hash, error))?;
             contract_action.zswap_state_key = Some(zswap_state_key);
         }
@@ -1507,7 +1554,7 @@ mod contract_state_translation_tests {
             }
             CommonLedgerState::V9 { .. } => unreachable!("constructed as V8"),
         }
-        LedgerState(state)
+        LedgerState::from(state)
     }
 
     fn v8_key(

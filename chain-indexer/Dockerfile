@@ -26,9 +26,13 @@ ARG PROFILE=release
 COPY --from=planner /build/recipe.json recipe.json
 # Same package and features as the build below, so cargo reuses every dependency compiled here.
 RUN cargo chef cook -p chain-indexer --locked --features cloud --profile $PROFILE --recipe-path recipe.json
+# The git commit, for `--version` and the startup journal, as .git is not in the build context.
+# Declared after cargo chef cook, so a new commit leaves the cached dependencies alone.
+ARG MIDNIGHT_INDEXER_GIT_SHA
 COPY --from=auditable /usr/local/cargo/bin/cargo-auditable /usr/local/cargo/bin/
 COPY . .
-RUN cargo auditable build -p chain-indexer --locked --features cloud --profile $PROFILE && \
+RUN : "${MIDNIGHT_INDEXER_GIT_SHA:?build arg required}" && \
+    cargo auditable build -p chain-indexer --locked --features cloud --profile $PROFILE && \
     if ! readelf -S "./target/${PROFILE/dev/debug}/chain-indexer" | grep -q '\.dep-v0'; then \
         echo "chain-indexer binary lacks the .dep-v0 section embedded by cargo auditable" >&2; exit 1; \
     fi && \
@@ -38,10 +42,9 @@ RUN cargo auditable build -p chain-indexer --locked --features cloud --profile $
     mkdir -p /runtime/opt/chain-indexer && \
     mv /build/chain-indexer/config.yaml /runtime/opt/chain-indexer
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
-# The base image predates the trixie-security zlib1g fix for CVE-2026-85091 and CVE-2026-76844.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates=20250419+deb13u1 zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 && \
+    apt-get install -y --no-install-recommends ca-certificates=20250419+deb13u1 && \
     rm -rf /var/lib/apt/lists/*
 RUN useradd -u 10001 -d /nonexistent -s /usr/sbin/nologin -M -c "" appuser && \
     passwd -l appuser && \
