@@ -79,11 +79,12 @@ its history, and the next merge starts from this one.
    Use nextest: the ledger DB tests need a process each.
 7. Run the two end-to-end suites, which need Docker and which `fork-image.yaml`
    does not run. They alone compare the state the ledger crates derive with a
-   real node's, block by block:
+   real node's, block by block. Set `APP__INFRA__SECRET` first, as the README
+   says:
 
    ```bash
    cargo build --features standalone -p indexer-standalone
-   cargo nextest run --features standalone -p indexer-tests native_e2e
+   cargo nextest run --features standalone -p indexer-tests --test native_e2e
    cargo build --release --features standalone -p indexer-standalone
    cargo nextest run --features standalone -p indexer-tests --run-ignored all hardfork
    ```
