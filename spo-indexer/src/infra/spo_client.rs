@@ -593,7 +593,9 @@ pub enum SPOClientError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockfrostClient, Config, SPOClientError, resolve_blockfrost_base_url};
+    use super::{
+        BlockfrostClient, Config, HttpPoolConfig, SPOClientError, resolve_blockfrost_base_url,
+    };
     use secrecy::SecretString;
     use std::{
         io::{BufRead, BufReader, Write},
