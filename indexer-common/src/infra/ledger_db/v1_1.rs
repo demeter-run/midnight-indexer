@@ -118,7 +118,7 @@ impl DB for LedgerDb {
                     .await
                     .unwrap_or_panic("cannot get node")
                     .map(|(object,)| {
-                        OnDiskObject::<Self::Hasher>::deserialize(&mut object.as_slice(), 0)
+                        OnDiskObject::<Self::Hasher>::deserialize_stored(&mut object.as_slice())
                     })
                     .transpose()
                     .unwrap_or_panic("cannot deserialize node as OnDiskObject")
@@ -268,11 +268,11 @@ impl DB for LedgerDb {
                                 ArenaHash::<Self::Hasher>::deserialize(&mut key.as_slice(), 0)
                                     .map_err(|error| sqlx::Error::Decode(error.into()))
                                     .and_then(|key| {
-                                        let object = OnDiskObject::<Self::Hasher>::deserialize(
-                                            &mut object.as_slice(),
-                                            0,
-                                        )
-                                        .map_err(|error| sqlx::Error::Decode(error.into()));
+                                        let object =
+                                            OnDiskObject::<Self::Hasher>::deserialize_stored(
+                                                &mut object.as_slice(),
+                                            )
+                                            .map_err(|error| sqlx::Error::Decode(error.into()));
                                         object.map(|object| (key, object))
                                     });
                             ready(key_and_object)
@@ -314,11 +314,11 @@ impl DB for LedgerDb {
                                 ArenaHash::<Self::Hasher>::deserialize(&mut key.as_slice(), 0)
                                     .map_err(|error| sqlx::Error::Decode(error.into()))
                                     .and_then(|key| {
-                                        let object = OnDiskObject::<Self::Hasher>::deserialize(
-                                            &mut object.as_slice(),
-                                            0,
-                                        )
-                                        .map_err(|error| sqlx::Error::Decode(error.into()));
+                                        let object =
+                                            OnDiskObject::<Self::Hasher>::deserialize_stored(
+                                                &mut object.as_slice(),
+                                            )
+                                            .map_err(|error| sqlx::Error::Decode(error.into()));
                                         object.map(|object| (key, object))
                                     });
                             ready(key_and_object)
@@ -459,9 +459,10 @@ impl DB for LedgerDb {
                     .map(|(key, object)| {
                         let key = ArenaHash::<Self::Hasher>::deserialize(&mut key.as_slice(), 0)
                             .unwrap_or_panic("cannot deserialize key as ArenaHash");
-                        let object =
-                            OnDiskObject::<Self::Hasher>::deserialize(&mut object.as_slice(), 0)
-                                .unwrap_or_panic("cannot deserialize node as OnDiskObject");
+                        let object = OnDiskObject::<Self::Hasher>::deserialize_stored(
+                            &mut object.as_slice(),
+                        )
+                        .unwrap_or_panic("cannot deserialize node as OnDiskObject");
                         (key, object)
                     })
                     .collect::<Vec<_>>();
@@ -962,6 +963,38 @@ fn assert_batch_update_sets_root_counts(db: &mut LedgerDb) {
     assert_eq!(db.root_count(), 2);
 }
 
+// In-lining is bounded by size, not depth, so a stored node can nest in-lined children deeper than
+// `OnDiskObject`'s bounded decoder allows. Every read of a node must still return it. Shared by
+// both suites, like `assert_get_root_count_reads_stored_count`.
+#[cfg(test)]
+fn assert_deep_in_lined_node_reads_back(db: &mut LedgerDb) {
+    const DEPTH: usize = 150;
+
+    // In `OnDiskObject`'s encoding, with compact lengths: a node without data and with one child,
+    // which is in-lined (discriminant one) and has one in-lined child itself, and so on.
+    let mut bytes = vec![0x00, 0x04];
+    bytes.extend([0x01, 0x00, 0x04].repeat(DEPTH - 1));
+    bytes.extend([0x01, 0x00, 0x00]);
+    assert!(
+        OnDiskObject::<DefaultHasher>::deserialize(&mut bytes.as_slice(), 0).is_err(),
+        "the node is too deep for the bounded decoder"
+    );
+    let object = OnDiskObject::<DefaultHasher>::deserialize_stored(&mut bytes.as_slice())
+        .expect("an OnDiskObject");
+
+    let key = arena_hash([0xcc; 32]);
+    db.insert_node(key.clone(), object);
+
+    let (_, batch_node) = db
+        .batch_get_nodes([key.clone()].into_iter())
+        .pop()
+        .expect("one node per key");
+    let (_, scanned_node) = db.scan(None, 1).0.pop().expect("one unpinned node");
+    for node in [db.get_node(&key), batch_node, Some(scanned_node)] {
+        assert_eq!(serialize_object(&node.expect("stored node")), bytes);
+    }
+}
+
 /// `get_root_count` must return the stored count, not the number of matching rows: `key` is the
 /// primary key, so a row-count aggregate can only ever be 0 or 1.
 ///
@@ -990,7 +1023,7 @@ pub(crate) mod sqlite_tests {
     use super::{
         SQLITE_MAX_BINDS, assert_batch_update_deletes_in_chunks_and_keeps_update_order,
         assert_batch_update_inserts_in_chunks, assert_batch_update_sets_root_counts,
-        assert_get_root_count_reads_stored_count,
+        assert_deep_in_lined_node_reads_back, assert_get_root_count_reads_stored_count,
     };
     use crate::infra::{
         ledger_db::v1_1::LedgerDb,
@@ -1130,6 +1163,16 @@ pub(crate) mod sqlite_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deep_in_lined_node_reads_back() -> Result<(), Box<dyn StdError>> {
+        let pool = setup_pool().await?;
+        let mut db = LedgerDb::new(pool);
+
+        assert_deep_in_lined_node_reads_back(&mut db);
+
+        Ok(())
+    }
+
     /// Root counts must accumulate across persists: storage-core's flush computes
     /// `stored count + delta`, so an under-reading `get_root_count` writes back a count that is
     /// too low. With a read saturating at 1 every persist stores `1 + 1`, and the count caps at
@@ -1221,7 +1264,8 @@ mod postgres_tests {
     use super::{
         BATCH_BYTES, BATCH_ROWS, assert_batch_update_deletes_in_chunks_and_keeps_update_order,
         assert_batch_update_inserts_in_chunks, assert_batch_update_sets_root_counts,
-        assert_get_root_count_reads_stored_count, insert_chunks,
+        assert_deep_in_lined_node_reads_back, assert_get_root_count_reads_stored_count,
+        insert_chunks,
     };
     use crate::infra::{
         ledger_db::v1_1::LedgerDb,
@@ -1308,6 +1352,16 @@ mod postgres_tests {
         let mut db = LedgerDb::new(pool);
 
         assert_get_root_count_reads_stored_count(&mut db);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deep_in_lined_node_reads_back() -> Result<(), Box<dyn StdError>> {
+        let (_container, pool) = setup_pool().await?;
+        let mut db = LedgerDb::new(pool);
+
+        assert_deep_in_lined_node_reads_back(&mut db);
 
         Ok(())
     }

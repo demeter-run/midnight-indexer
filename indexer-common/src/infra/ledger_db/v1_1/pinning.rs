@@ -566,8 +566,9 @@ impl LedgerDb {
                     found_pinned.push(hash(&key));
                     continue;
                 };
-                let object = OnDiskObject::<DefaultHasher>::deserialize(&mut object.as_slice(), 0)
-                    .unwrap_or_panic("cannot deserialize node as OnDiskObject");
+                let object =
+                    OnDiskObject::<DefaultHasher>::deserialize_stored(&mut object.as_slice())
+                        .unwrap_or_panic("cannot deserialize node as OnDiskObject");
                 for child in refs(&object) {
                     if seen.insert(child.clone()) {
                         frontier.push(child.clone());
@@ -1267,7 +1268,7 @@ mod tests {
         assert_eq!(take_queued().roots, HashSet::from([mixed.hash()]));
     }
 
-    // Batches built by hand, some of shapes storage-core 1.2.3 does not send: without deletes, a
+    // Batches built by hand, some of shapes storage-core does not send: without deletes, a
     // root's written nodes are pinned and its row flagged, while a root written without a count, or
     // with its count back to zero, stays queued; a flush that deletes pins nothing, and a pinned
     // node it deletes leaves `PINNED`; diamonds above an older unpinned node leave every root above
