@@ -63,18 +63,25 @@ Finalized ─▶ Chunk ─▶ Resolve ─▶ Source ─▶ Verify ─▶ Emit �
 A node outage does not end the indexer: lost connections are replaced, retrying until the node is
 reachable again, and sourcing resumes after the last block emitted. After every
 `reconnect_max_attempts` failed tries the node counts as unreachable and an error is logged;
-`indexer_node_connected` and `indexer_node_unreachable_seconds` show the outage.
+`indexer_node_connected` and `indexer_node_unreachable_seconds` show the outage. Readiness and
+`indexer_caught_up` do not: they change only when a block is indexed.
 
 The node must run with **`--state-pruning archive`**: the `archive_v1_*` methods exist only on
 archive nodes, and chain-indexer refuses to start without them, naming the missing methods. All
 calls go over one WebSocket connection, batched up to `rpc_batch_size` calls with up to
-`rpc_batches_in_flight` batches in flight.
+`rpc_batches_in_flight` batches in flight. A node answers a batch whose reply exceeds its
+`--rpc-max-response-size` (15 MiB by default) with one error, which ends the connection: the
+headers and bodies are then asked for in batches of half the size, down to single calls, and a
+warning is logged each time. The smaller size is kept until a restart.
 
 **Memory** is bounded in blocks: at most `source_chunks_ahead` chunks being sourced, as many
 waiting for decode, the one the sourcing holds while waiting to hand it on, the chunks decoding
 at once (two when `source_chunk_size` is at least the number of decode threads) and the one chunk
 being indexed, each of at most `source_chunk_size` blocks, plus one block held back until the
-next chunk confirms it: (8 + 8 + 1 + 2 + 1) × 64 + 1 ≈ 1,300 blocks with the defaults.
+next chunk confirms it: (8 + 8 + 1 + 2 + 1) × 64 + 1 ≈ 1,300 blocks with the defaults. The chunk
+that ends at the finalized height is the exception: it holds up to 256 blocks, whatever
+`source_chunk_size` is. Where finality advances in jumps several such chunks can be held, at most
+20 × 256 ≈ 5,100 blocks with the defaults.
 
 How fast blocks can be sourced depends mostly on the node. `just source-throughput <url>` measures
 the pipeline alone against a node, with per-interval rates and per-block sizes.

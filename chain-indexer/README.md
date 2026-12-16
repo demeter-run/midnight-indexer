@@ -31,7 +31,8 @@ Blocks are sourced in chunks ahead of indexing, verified, and decoded on a dedic
 | `application.decode_cpu_threads` | cores − 1 | Threads decoding blocks. |
 
 Blocks held in memory are bounded by about `2 × source_chunks_ahead × source_chunk_size` plus a
-few chunks.
+few chunks. The chunk ending at the finalized height holds up to 256 blocks, whatever
+`source_chunk_size` is.
 
 ## Tools
 

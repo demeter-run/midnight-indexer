@@ -46,8 +46,19 @@ This branch tracks the upstream release tag **`v4.4.200-rc.1`** of
   `9e3fc8f2`, cherry-picked with its original author). The chain indexer fetches
   blocks in batches, ahead of indexing, and decodes them on other threads; see
   "Block sourcing" in `docs/architecture.md`. It reads the node through the
-  `archive_v1_*` methods only, so the node must run with
-  `--state-pruning archive`, and the indexer refuses to start without them.
+  `archive_v1_*`, `chainHead_v1_*` and `chainSpec_v1_*` methods, and
+  `rpc_methods` at startup, so a gateway must let all of them through. The
+  `archive_v1_*` ones need a node running with `--state-pruning archive`; the
+  indexer refuses to start without them.
+  The chain indexer itself waits out a node outage, but `indexer-standalone`
+  can still exit in one: its SPO component gives up after
+  `infra.spo_node.reconnect_max_attempts` tries, and the process ends at its
+  next query. Keep a restart policy. `/ready` and `indexer_caught_up` change
+  only when a block is indexed, so both stay as they were during an outage:
+  watch `indexer_node_connected` and `indexer_node_unreachable_seconds`.
+  Follow-up commits, to drop with it, fix what its review found: heights when
+  the node reports a finalized block twice, batches the node refuses for the
+  size of their reply, and the logs and metrics of an outage.
   The commit sits on upstream's support for node 3.0, which this branch does not
   have: `runtimes/v3_0_0.rs` and the tests recorded on that runtime are left
   out, and `runtimes/v2_1_300.rs` takes the form the commit gives the other
@@ -92,9 +103,11 @@ its history, and the next merge starts from this one.
    ```
 
    Use nextest: the ledger DB tests need a process each.
-7. Run the two end-to-end suites, which need Docker and which `fork-image.yaml`
-   does not run. They compare the state the ledger crates derive with a real
-   node's, block by block, which the suites of step 6 don't. Set
+7. Run the end-to-end suites, which need Docker and which `fork-image.yaml`
+   does not run. `native_e2e` and `hardfork` compare the state the ledger crates
+   derive with a real node's, block by block, which the suites of step 6 don't.
+   `finality_e2e` and `rpc_batch_e2e` check what block sourcing relies on in the
+   node: how it reports finality, and that it answers a batch in order. Set
    `APP__INFRA__SECRET` first, as the README says, and pull the node and toolkit
    images, or the time limit of nextest can end the second suite:
 
@@ -103,9 +116,11 @@ its history, and the next merge starts from this one.
    cargo nextest run --features standalone -p indexer-tests --test native_e2e
    cargo build --release --features standalone -p indexer-standalone
    cargo nextest run --features standalone -p indexer-tests --run-ignored all hardfork
+   cargo nextest run --features standalone -p indexer-tests --run-ignored all \
+     --test finality_e2e --test rpc_batch_e2e
    ```
 
-   Both use short development chains. For a live network, `docs/testing.md`
+   All use short development chains. For a live network, `docs/testing.md`
    ("Rolling out the per-block `StateKey` guard") asks for the sync suite before
    an image is released, and merging to this branch releases one.
 8. Check that a database written by the image in use resumes on the new one,
