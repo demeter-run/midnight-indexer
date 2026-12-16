@@ -19,3 +19,5 @@ pub mod config;
 pub mod domain;
 pub mod infra;
 pub mod pipeline;
+#[cfg(test)]
+mod testing;

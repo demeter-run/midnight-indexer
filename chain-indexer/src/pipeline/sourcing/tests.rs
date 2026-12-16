@@ -13,21 +13,28 @@
 
 use crate::{
     domain::BlockRef,
-    infra::subxt_node::rpc::{self, Call, CallResult, ReconnectPolicy, method, testing::FakeNode},
+    infra::subxt_node::rpc::{
+        self, Call, CallResult, REQUIRED_METHODS, ReconnectPolicy, method,
+        testing::{FakeNode, WsNode},
+    },
     pipeline::sourcing::{
         Block, Chunk, Config, Error, Failures, Source, call_value,
+        storage::{AURA_AUTHORITIES, BABE_AUTHORITIES},
         tests::chain::{Chain, bytes_of, config, follow, fork, hash, height_of, hex, start},
     },
+    testing::{capture_logs, logged, metric as value_of},
 };
 use futures::{StreamExt, TryStreamExt};
 use indexer_common::domain::{BlockNumber, ByteArray, ProtocolVersionError};
+use log::Level;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use parity_scale_codec::Encode;
 use serde_json::{Value, json};
 use std::{
     mem,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -38,7 +45,10 @@ use subxt::{
     },
     utils::H256,
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::{
+    task,
+    time::{Instant, sleep, timeout},
+};
 
 pub(crate) mod chain;
 
@@ -197,6 +207,166 @@ async fn wrong_block_at_the_finalized_height_is_not_emitted() {
     assert_eq!(
         emitted_heights(&source, start(9)).await,
         (10..=20).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn change_at_a_chunks_first_block() {
+    // The authority set and the terms and conditions change at 110, the first block of the second
+    // chunk, whose parent the node is asked for.
+    let numbered = |n| if n < 110 { 1 } else { 2 };
+    let (_, node) = Chain {
+        authority_sets: (0..=130).map(numbered).collect(),
+        system_parameters: (0..=130).map(numbered).collect(),
+        ..Default::default()
+    }
+    .node();
+    let node = node.with_subscriptions(vec![follow(1_000, 1_000)]);
+    let source = Source::new(Arc::new(node), config(10, 2));
+
+    let blocks = run_to_end(&source, start(99), 119).await;
+
+    assert_canonical(&blocks, 100..=119);
+    for block in blocks {
+        let Block::Block {
+            height,
+            authority_set,
+            terms_and_conditions,
+            ..
+        } = block
+        else {
+            panic!("no genesis");
+        };
+        // Aura's set is the parent's, BABE's the block's own.
+        let set = |n| vec![[numbered(n); 32]].encode().into();
+        let expected = [
+            (AURA_AUTHORITIES.key.to_vec().into(), set(height - 1)),
+            (BABE_AUTHORITIES.key.to_vec().into(), set(height)),
+        ];
+        assert_eq!(authority_set, expected, "block {height}");
+        // Read at the run's first block and at the change.
+        assert_eq!(
+            terms_and_conditions.is_some(),
+            [100, 110].contains(&height),
+            "block {height}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_blocks_are_sourced_in_smaller_batches() {
+    // From 120 to 139 the bodies are so large that the node refuses a batch with more than two. A
+    // refusal ends the connection, and with it the storage queries still open, so the chunks fail
+    // and are sourced again.
+    let (chain, _) = Chain::default().node();
+    let node = node_answering(chain, |call| {
+        (call.method == method::ARCHIVE_BODY
+            && (120..140).contains(&height_of(&bytes_of(&call.params[0]))))
+        .then(|| Ok(json!([hex([0; 10_000])])))
+    })
+    .with_max_reply_bytes(50_000)
+    .with_delay(Duration::from_millis(10))
+    .with_notification_interval(Duration::from_millis(5))
+    .with_subscriptions(vec![follow(1_000, 1_000); 10]);
+    let node = Arc::new(node);
+    let source = Source::new(node.clone(), config(32, 2));
+
+    let blocks = run_to_end(&source, start(99), 170).await;
+
+    assert_canonical(&blocks, 100..=170);
+    // Batches of 64, 32, 16 and 8 calls, two a block.
+    assert_eq!(node.refusals(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_name_the_cause() {
+    // The node cannot build block 105: every third failure in a row is an error.
+    capture_logs();
+    let (_, node) = Chain {
+        failing: vec![105],
+        ..Default::default()
+    }
+    .node();
+    let node = node.with_subscriptions(vec![follow(1_000, 1_000)]);
+    emitted_heights(&Source::new(Arc::new(node), config(2, 1)), start(99)).await;
+
+    let cause = "archive_v1_header failed: JSON-RPC error -32000: cannot build block";
+    for level in [Level::Warn, Level::Error] {
+        let logged = logged(level)
+            .into_iter()
+            .filter(|record| record.starts_with("block sourcing"))
+            .collect::<Vec<_>>();
+        assert!(!logged.is_empty(), "{level}");
+        assert!(
+            logged.iter().all(|record| record.contains(cause)),
+            "{logged:?}"
+        );
+    }
+
+    // The genesis ledger state is not hex, for good.
+    capture_logs();
+    let (chain, _) = Chain::default().node();
+    let node = node_answering(chain, |call| {
+        (call.method == method::CHAIN_SPEC_PROPERTIES)
+            .then(|| Ok(json!({ "genesis_state": "0xzz" })))
+    })
+    .with_subscriptions(vec![follow(1_000, 1_000)]);
+    let (chunks, _finalized) = Source::new(Arc::new(node), config(2, 1)).run(None, None);
+    chunks.collect::<Vec<_>>().await;
+
+    let errors = logged(Level::Error);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains(
+            &const_hex::FromHexError::InvalidHexCharacter { c: 'z', index: 0 }.to_string()
+        ),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_to_a_node_that_is_down_at_first() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    capture_logs();
+    let connected = || value_of(&recorder, rpc::metric::CONNECTED);
+    let unreachable = || value_of(&recorder, rpc::metric::UNREACHABLE_SECONDS);
+    let up = Arc::new(AtomicBool::new(false));
+    let node = WsNode::start(up.clone(), |_, message| {
+        // The only request is for the node's methods.
+        let methods = json!({ "methods": REQUIRED_METHODS });
+        Some(vec![
+            json!([{ "jsonrpc": "2.0", "id": message[0]["id"], "result": methods }]),
+        ])
+    })
+    .await;
+
+    let connect = task::spawn({
+        let url = node.url.clone();
+        async move { Source::connect(&url, config(1, 1)).await.map(|_| ()) }
+    });
+    timeout(Duration::from_secs(10), async {
+        while unreachable().is_none_or(|seconds| seconds == 0.0) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the outage shows");
+    assert_eq!(connected(), Some(0.0));
+
+    up.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("connected in time")
+        .expect("the task ends")
+        .expect("the node serves every method");
+    assert_eq!(connected(), Some(1.0));
+    assert_eq!(unreachable(), Some(0.0));
+
+    let warnings = logged(Level::Warn);
+    assert!(
+        warnings[0].contains("error=node connection lost: "),
+        "{warnings:?}"
     );
 }
 

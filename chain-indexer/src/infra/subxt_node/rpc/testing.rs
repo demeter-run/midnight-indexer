@@ -12,23 +12,35 @@
 // limitations under the License.
 
 //! An in-memory [Transport] answering calls with a given function, with switches for the failure
-//! modes of a real node: lost connections, refused batches and slow responses.
+//! modes of a real node: lost connections, refused batches and slow responses; and [WsNode], a node
+//! on a real WebSocket.
 
-use crate::infra::subxt_node::rpc::{Call, CallResult, Subscription, Transport, TransportError};
-use futures::{StreamExt, stream};
+use crate::infra::subxt_node::rpc::{
+    Call, CallResult, Subscription, Transport, TransportError, json_size,
+};
+use futures::{SinkExt, StreamExt, stream};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
+    future::pending,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::time::sleep;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    select,
+    sync::watch,
+    task::JoinSet,
+    time::sleep,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 type Respond = dyn Fn(&Call) -> CallResult + Send + Sync;
 type DelayFor = dyn Fn(&[Call]) -> Duration + Send + Sync;
+type SubscriptionDelayFor = dyn Fn(&[Value]) -> Duration + Send + Sync;
 type TimeoutFor = dyn Fn(&[Call]) -> bool + Send + Sync;
 type RespondSubscribe = dyn Fn(&'static str, &[Value]) -> Option<Vec<Value>> + Send + Sync;
 
@@ -38,8 +50,11 @@ pub struct FakeNode {
     respond_subscribe: Option<Box<RespondSubscribe>>,
     delay: Duration,
     delay_for: Option<Box<DelayFor>>,
+    subscription_delay_for: Option<Box<SubscriptionDelayFor>>,
     live_subscriptions: Arc<AtomicUsize>,
     max_batch_size: Option<usize>,
+    max_reply_bytes: Option<usize>,
+    refusals: watch::Sender<usize>,
     disconnects: AtomicUsize,
     connection_lost: AtomicBool,
     timeouts: AtomicUsize,
@@ -64,8 +79,11 @@ impl FakeNode {
             respond_subscribe: None,
             delay: Duration::ZERO,
             delay_for: None,
+            subscription_delay_for: None,
             live_subscriptions: Arc::default(),
             max_batch_size: None,
+            max_reply_bytes: None,
+            refusals: watch::Sender::default(),
             disconnects: AtomicUsize::new(0),
             connection_lost: AtomicBool::new(false),
             timeouts: AtomicUsize::new(0),
@@ -99,6 +117,17 @@ impl FakeNode {
         }
     }
 
+    /// Send a subscription's first notification after a delay that depends on its parameters.
+    pub fn with_subscription_delay_for(
+        self,
+        delay_for: impl Fn(&[Value]) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            subscription_delay_for: Some(Box::new(delay_for)),
+            ..self
+        }
+    }
+
     /// The number of subscriptions not yet dropped.
     pub fn live_subscriptions(&self) -> usize {
         self.live_subscriptions.load(Ordering::SeqCst)
@@ -110,6 +139,20 @@ impl FakeNode {
             max_batch_size: Some(max_batch_size),
             ..self
         }
+    }
+
+    /// Refuse batches of several calls whose results exceed the given size, as a node does: the
+    /// connection is lost, with every batch in flight and every subscription on it.
+    pub fn with_max_reply_bytes(self, max_reply_bytes: usize) -> Self {
+        Self {
+            max_reply_bytes: Some(max_reply_bytes),
+            ..self
+        }
+    }
+
+    /// The number of batches refused for the size of their reply.
+    pub fn refusals(&self) -> usize {
+        *self.refusals.borrow()
     }
 
     /// Lose the connection on the next `n` batches.
@@ -256,10 +299,29 @@ impl Transport for Arc<FakeNode> {
             .as_ref()
             .map(|delay_for| delay_for(calls))
             .unwrap_or(self.delay);
-        sleep(delay).await;
+        let mut refusals = self.refusals.subscribe();
+        let refused = select! {
+            biased;
+            _ = refusals.changed() => true,
+            _ = sleep(delay) => false,
+        };
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if refused {
+            return Err(TransportError::Refused("another batch was refused".into()));
+        }
 
-        Ok(calls.iter().map(|call| (self.respond)(call)).collect())
+        let results = calls
+            .iter()
+            .map(|call| (self.respond)(call))
+            .collect::<Vec<_>>();
+        let bytes = results.iter().flatten().map(json_size).sum::<usize>();
+        if calls.len() > 1 && self.max_reply_bytes.is_some_and(|max| bytes > max) {
+            self.connection_lost.store(true, Ordering::SeqCst);
+            self.refusals.send_modify(|refusals| *refusals += 1);
+            return Err(TransportError::Refused("reply too large".into()));
+        }
+
+        Ok(results)
     }
 
     async fn subscribe(
@@ -289,8 +351,20 @@ impl Transport for Arc<FakeNode> {
             }
         };
         let interval = self.notification_interval;
+        let delay = self
+            .subscription_delay_for
+            .as_ref()
+            .map(|delay_for| delay_for(&params))
+            .unwrap_or_default();
+        let mut refusals = self.refusals.subscribe();
+        let connection_lost = async move {
+            if refusals.changed().await.is_err() {
+                pending::<()>().await
+            }
+        };
         let live = LiveSubscription::new(self.live_subscriptions.clone());
-        let notifications = stream::iter(notifications)
+        let notifications = stream::once(sleep(delay))
+            .flat_map(move |_| stream::iter(notifications.clone()))
             .then(move |notification| async move {
                 sleep(interval).await;
                 Ok(notification)
@@ -304,6 +378,7 @@ impl Transport for Arc<FakeNode> {
                 let _live = &live;
                 notification
             })
+            .take_until(connection_lost)
             .boxed();
 
         Ok(Subscription {
@@ -342,5 +417,73 @@ impl LiveSubscription {
 impl Drop for LiveSubscription {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type Answer = dyn Fn(usize, &Value) -> Option<Vec<Value>> + Send + Sync;
+
+/// A JSON-RPC node on a WebSocket, until dropped.
+pub struct WsNode {
+    pub url: String,
+    connections: Arc<AtomicUsize>,
+    _server: JoinSet<()>,
+}
+
+impl WsNode {
+    /// A node sending the messages `answer` returns for the number of the connection, from 1, and a
+    /// message received on it; `None` drops the connection. It drops connections unopened while
+    /// `up` is false.
+    pub async fn start(
+        up: Arc<AtomicBool>,
+        answer: impl Fn(usize, &Value) -> Option<Vec<Value>> + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port is free");
+        let address = listener.local_addr().expect("the listener has an address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let mut server = JoinSet::new();
+        server.spawn({
+            let connections = connections.clone();
+            let answer: Arc<Answer> = Arc::new(answer);
+            async move {
+                let mut open = JoinSet::new();
+                loop {
+                    let (stream, _) = listener.accept().await.expect("a connection is accepted");
+                    if up.load(Ordering::SeqCst) {
+                        let connection = connections.fetch_add(1, Ordering::SeqCst) + 1;
+                        open.spawn(serve(stream, connection, answer.clone()));
+                    }
+                }
+            }
+        });
+
+        Self {
+            url: format!("ws://{address}"),
+            connections,
+            _server: server,
+        }
+    }
+
+    /// The number of connections opened.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+async fn serve(stream: TcpStream, connection: usize, answer: Arc<Answer>) {
+    let mut socket = accept_async(stream).await.expect("a WebSocket handshake");
+    while let Some(Ok(message)) = socket.next().await {
+        let Message::Text(message) = message else {
+            continue;
+        };
+        let message = serde_json::from_str(&message).expect("a request is JSON");
+        let Some(answers) = answer(connection, &message) else {
+            return;
+        };
+        for answer in answers {
+            // Fails if the client has gone.
+            let _ = socket.send(Message::text(answer.to_string())).await;
+        }
     }
 }

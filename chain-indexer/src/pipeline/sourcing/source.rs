@@ -120,7 +120,7 @@ pub(super) async fn source<T: Transport>(
     };
 
     let (results, (storage, parent_storage)) = try_join(
-        async { rpc.batch(batch).await.map_err(Error::from) },
+        async { rpc.batch_in_parts(batch).await.map_err(Error::from) },
         try_join(storage, parent_storage),
     )
     .await?;

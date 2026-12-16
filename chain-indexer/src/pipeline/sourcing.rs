@@ -34,8 +34,9 @@ use futures::{
     stream::{BoxStream, FuturesOrdered},
 };
 use http::{HeaderMap, HeaderValue, header::USER_AGENT};
-use indexer_common::domain::{
-    BlockHash, BlockNumber, ByteArray, ByteVec, ProtocolVersion, ProtocolVersionError,
+use indexer_common::{
+    domain::{BlockHash, BlockNumber, ByteArray, ByteVec, ProtocolVersion, ProtocolVersionError},
+    error::StdErrorExt,
 };
 use log::{error, warn};
 use metrics::{counter, gauge};
@@ -332,10 +333,11 @@ impl Source<WsTransport> {
         ));
         let headers = HeaderMap::from_iter([(USER_AGENT, user_agent)]);
         let connect = || WsTransport::new(url, headers.clone());
+        gauge!(rpc::metric::CONNECTED).set(0.0);
         let transport = match connect().await {
             Ok(transport) => transport,
             Err(error) => {
-                warn!(error:%; "cannot connect to node, retrying");
+                warn!(error:% = error.as_chain(); "cannot connect to node, retrying");
                 config.reconnect_policy.retry(connect).await
             }
         };
@@ -527,7 +529,7 @@ impl<T: Transport> Producer<T> {
                 Err(error) if error.is_permanent() => {
                     let height = next_height(progress.emitted);
                     counter!(metric::SOURCE_ERROR_COUNT).increment(1);
-                    error!(error:%, height; "block sourcing failed for good");
+                    error!(error:% = error.as_chain(), height; "block sourcing failed for good");
                     let _ = self.chunks.send(Err(error)).await;
                     return;
                 }
@@ -540,13 +542,13 @@ impl<T: Transport> Producer<T> {
                     let policy = self.config.reconnect_policy;
                     if policy.escalates(in_a_row) {
                         error!(
-                            error:%,
+                            error:% = error.as_chain(),
                             height,
                             failures = in_a_row;
                             "block sourcing keeps failing at the same height, retrying"
                         );
                     } else {
-                        warn!(error:%, height; "block sourcing failed, retrying");
+                        warn!(error:% = error.as_chain(), height; "block sourcing failed, retrying");
                     }
 
                     // Resume after the last block emitted.

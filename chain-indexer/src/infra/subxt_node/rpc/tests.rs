@@ -11,18 +11,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::infra::subxt_node::rpc::{
-    Batch, Call, CallResult, Count, Error, MAX_SUBSCRIPTIONS, NodeRpc, REQUIRED_METHODS,
-    ReconnectPolicy, Subscription, Transport, TransportError, json_size, method, testing::FakeNode,
+use crate::{
+    infra::subxt_node::rpc::{
+        Batch, Call, CallResult, Count, Error, MAX_SUBSCRIPTIONS, NodeRpc, REQUIRED_METHODS,
+        ReconnectPolicy, Subscription, Transport, TransportError, WsTransport, json_size, method,
+        metric,
+        testing::{FakeNode, WsNode},
+    },
+    testing::{capture_logs, logged, metric as value_of},
 };
 use futures::{StreamExt, TryStreamExt, stream};
+use http::HeaderMap;
 use indexer_common::domain::{BlockNumber, ByteArray};
+use log::Level;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
 use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -71,6 +79,137 @@ async fn rejected_batch() {
 
     assert!(matches!(error, Error::BatchRejected { batch_size: 4, .. }));
     assert!(error.to_string().contains("rpc_batch_size"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_batch_is_sent_in_parts() {
+    // Each result takes 100 bytes, so the node answers at most three calls together.
+    let node = Arc::new(FakeNode::new(padded_height).with_max_reply_bytes(350));
+    let rpc = node_rpc(node.clone(), 8, 1);
+
+    let results = rpc
+        .batch_in_parts(heights(8))
+        .await
+        .expect("the parts are answered");
+
+    let expected = (0..8)
+        .map(|height| padded_height(&hash_by_height(height)))
+        .collect::<Vec<_>>();
+    assert_eq!(results, expected);
+    assert_eq!(node.batch_sizes(), [8, 4, 2, 2, 2, 2]);
+
+    // Later calls keep to the size that was answered.
+    rpc.batch_in_parts(heights(5))
+        .await
+        .expect("the parts are answered");
+    assert_eq!(node.batch_sizes()[6..], [2, 2, 1]);
+    assert_eq!(node.refusals(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_single_call_fails() {
+    let node = Arc::new(FakeNode::new(echo).with_max_batch_size(0));
+    let rpc = node_rpc(node, 4, 1);
+
+    let error = timeout(Duration::from_secs(60), rpc.batch_in_parts(heights(4)))
+        .await
+        .expect("a single call is not retried without end")
+        .expect_err("no call is answered");
+
+    assert!(
+        matches!(error, Error::BatchRejected { batch_size: 1, .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_rejected_on_an_open_connection_is_sent_in_parts() {
+    let node = Arc::new(FakeNode::new(echo).with_max_batch_size(3));
+    let rpc = node_rpc(node.clone(), 8, 1);
+
+    rpc.batch_in_parts(heights(8))
+        .await
+        .expect("the parts are answered");
+
+    assert_eq!(node.batch_sizes(), [2, 2, 2, 2]);
+}
+
+#[tokio::test]
+async fn lost_websocket_is_replaced() {
+    // The first connection is dropped at a batch, the second at a subscription.
+    let node = WsNode::start(up(), |connection, message| {
+        let dropped = match connection {
+            1 => message.is_array(),
+            2 => message.is_object(),
+            _ => false,
+        };
+        (!dropped).then(|| answers(message))
+    })
+    .await;
+    let rpc = ws_rpc(&node).await;
+
+    let results = rpc
+        .batch(heights(3))
+        .await
+        .expect("batch succeeds on the second connection");
+    let expected = (0..3)
+        .map(|height| echo(&hash_by_height(height)))
+        .collect::<Vec<_>>();
+    assert_eq!(results, expected);
+
+    let event = rpc
+        .subscribe(
+            method::ARCHIVE_STORAGE,
+            vec![],
+            method::ARCHIVE_STOP_STORAGE,
+        )
+        .await
+        .expect("subscription succeeds on the third connection")
+        .notifications
+        .next()
+        .await
+        .expect("a notification")
+        .expect("the notification is received");
+    assert_eq!(event, json!({ "event": "storageDone" }));
+    assert_eq!(node.connections(), 3);
+}
+
+#[tokio::test]
+async fn batch_refused_on_a_websocket_is_sent_in_parts() {
+    // A node answers a batch with too large a reply with one error, with a null ID.
+    let node = WsNode::start(up(), |_, message| {
+        if message.as_array().is_some_and(|calls| calls.len() > 2) {
+            Some(vec![json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32011, "message": "The batch response was too large" },
+            })])
+        } else {
+            Some(answers(message))
+        }
+    })
+    .await;
+    let rpc = ws_rpc(&node).await;
+
+    let results = rpc
+        .batch_in_parts(heights(8))
+        .await
+        .expect("the parts are answered");
+    let expected = (0..8)
+        .map(|height| echo(&hash_by_height(height)))
+        .collect::<Vec<_>>();
+    assert_eq!(results, expected);
+    // Eight and four calls were refused once each, ending a connection.
+    assert_eq!(node.connections(), 3);
+
+    let error = rpc
+        .batch(heights(3))
+        .await
+        .expect_err("calls to answer together are not sent in parts");
+    assert!(
+        matches!(error, Error::BatchRejected { batch_size: 3, .. }),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -253,6 +392,84 @@ async fn reconnect_until_reachable() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn outage_gauges() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let gauges = || {
+        (
+            value_of(&recorder, metric::CONNECTED),
+            value_of(&recorder, metric::UNREACHABLE_SECONDS),
+        )
+    };
+
+    // The first connection took a while: from then on the node is connected.
+    let attempts = AtomicUsize::new(0);
+    POLICY
+        .retry(|| async {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0..5 => Err(TransportError::Disconnected("node is down".into())),
+                _ => Ok(()),
+            }
+        })
+        .await;
+    assert!(gauges().1.is_some());
+    let node = Arc::new(
+        FakeNode::new(echo)
+            .with_disconnects(1)
+            .with_failing_reconnects(100),
+    );
+    let rpc = node_rpc(node, 4, 1);
+    assert_eq!(gauges(), (Some(1.0), Some(0.0)));
+
+    // An outage later on, and its end.
+    let batch = task::spawn(async move { rpc.batch(heights(2)).await });
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(gauges().0, Some(0.0));
+    batch
+        .await
+        .expect("the task ends")
+        .expect("batch succeeds after the outage");
+    assert_eq!(gauges(), (Some(1.0), Some(0.0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_name_the_cause() {
+    capture_logs();
+    let node = FakeNode::new(echo)
+        .with_disconnects(1)
+        .with_failing_reconnects(3);
+    let rpc = node_rpc(Arc::new(node), 4, 1);
+    rpc.batch(heights(2))
+        .await
+        .expect("batch succeeds after reconnecting");
+    for calls in [1, 2] {
+        let node = FakeNode::new(echo).with_timeouts(3);
+        let rpc = node_rpc(Arc::new(node), 4, 1);
+        rpc.batch(heights(calls))
+            .await
+            .expect("batch succeeds after three timeouts");
+    }
+
+    let warnings = logged(Level::Warn);
+    assert!(
+        warnings[0].contains("node connection lost: fake disconnect"),
+        "{warnings:?}"
+    );
+    let errors = logged(Level::Error);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(
+        errors[0].contains("node connection lost: fake reconnect failure"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1..]
+            .iter()
+            .all(|error| error.contains("no answer from the node in time: fake timeout")),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn single_reconnect() {
     // Eight batches in flight at once lose the connection: one reconnect replaces it for all.
     let node = Arc::new(FakeNode::new(echo).with_connection_lost());
@@ -402,6 +619,57 @@ async fn check_methods() {
 /// Echo the call, so results can be matched to calls.
 fn echo(call: &Call) -> CallResult {
     Ok(json!({ "method": call.method, "params": call.params }))
+}
+
+/// The messages of a node echoing calls: the answers to a batch, not in order, or a subscription's
+/// ID and only notification.
+fn answers(message: &Value) -> Vec<Value> {
+    let result =
+        |id: &Value, result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+
+    match message.as_array() {
+        Some(calls) => {
+            let answers = calls.iter().rev().map(|call| {
+                let echoed = json!({ "method": call["method"], "params": call["params"] });
+                result(&call["id"], echoed)
+            });
+            vec![answers.collect()]
+        }
+        None => vec![
+            result(&message["id"], json!("storage-1")),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "archive_v1_storageEvent",
+                "params": { "subscription": "storage-1", "result": { "event": "storageDone" } },
+            }),
+        ],
+    }
+}
+
+/// The height asked for, in 100 bytes of JSON.
+fn padded_height(call: &Call) -> CallResult {
+    Ok(format!("{:098}", call.params[0].as_u64().expect("height")).into())
+}
+
+fn hash_by_height(height: BlockNumber) -> Call {
+    let Batch(mut calls) = Batch::default().hash_by_height(height);
+    calls.pop().expect("one call")
+}
+
+fn up() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(true))
+}
+
+async fn ws_rpc(node: &WsNode) -> NodeRpc<WsTransport> {
+    let transport = WsTransport::new(&node.url, HeaderMap::new())
+        .await
+        .expect("the node is up");
+    NodeRpc::new(
+        transport,
+        NonZeroUsize::new(8).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        POLICY,
+    )
 }
 
 fn heights(n: BlockNumber) -> Batch {

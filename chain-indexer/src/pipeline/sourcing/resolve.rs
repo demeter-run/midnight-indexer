@@ -112,7 +112,7 @@ async fn resolve_finalized_hashes<T: Transport>(
 #[cfg(test)]
 mod tests {
     use crate::{
-        infra::subxt_node::rpc::method,
+        infra::subxt_node::rpc::{self, method},
         pipeline::sourcing::{
             Error::*,
             resolve,
@@ -180,6 +180,22 @@ mod tests {
                 .iter()
                 .all(|calls| calls[0] == method::ARCHIVE_FINALIZED_HEIGHT),
             "{requests:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_request_is_not_sent_in_parts() {
+        // Parts could be answered by two nodes, or the hashes without the finalized height.
+        let (_, node) = Chain::default().node();
+        let rpc = node_rpc(Arc::new(node.with_max_batch_size(8)), 64, 4);
+
+        let error = resolve(&rpc, 100..=110)
+            .await
+            .expect_err("the request is refused");
+
+        assert!(
+            matches!(error, Rpc(rpc::Error::BatchRejected { batch_size: 12, .. })),
+            "{error:?}"
         );
     }
 

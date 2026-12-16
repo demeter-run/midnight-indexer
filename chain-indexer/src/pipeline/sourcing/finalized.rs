@@ -22,8 +22,11 @@ use crate::{
     },
 };
 use futures::StreamExt;
-use indexer_common::domain::{BlockHash, BlockNumber};
-use log::{debug, warn};
+use indexer_common::{
+    domain::{BlockHash, BlockNumber},
+    error::StdErrorExt,
+};
+use log::{debug, error, warn};
 use metrics::{counter, gauge};
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,13 +46,13 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// renewed on `stop`, when it ends, when silent for `recovery_timeout`, and after any error: at once
 /// if it was silent, or published a finalized block and then stopped, ended or yielded an error;
 /// after a backoff if a call or an event failed, or it stopped, ended or yielded an error before
-/// publishing.
+/// publishing. Every `reconnect_max_attempts` such failures in a row are logged as an error.
 pub(super) async fn follow_finalized<T: Transport>(
     rpc: &NodeRpc<T>,
     recovery_timeout: Duration,
     finalized: &watch::Sender<Option<BlockRef<BlockNumber>>>,
 ) {
-    let mut failures = 0;
+    let mut failures = 0u32;
     while !finalized.is_closed() {
         match follow_once(rpc, recovery_timeout, finalized).await {
             Ok(true) => failures = 0,
@@ -57,11 +60,23 @@ pub(super) async fn follow_finalized<T: Transport>(
                 let delay = RESUBSCRIBE_DELAY
                     .saturating_mul(2u32.saturating_pow(failures))
                     .min(recovery_timeout);
-                if let Err(error) = result {
+                failures = failures.saturating_add(1);
+                counter!(metric::SOURCE_ERROR_COUNT).increment(1);
+                let error = match result {
+                    Err(error) => error.as_chain(),
+                    Ok(_) => "chainHead_v1_follow reported no finalized block".to_owned(),
+                };
+                if rpc.reconnect_policy().escalates(failures as usize) {
+                    error!(
+                        error:%,
+                        failures,
+                        delay:?;
+                        "following finalized blocks keeps failing, resubscribing"
+                    );
+                } else {
                     warn!(error:%, delay:?; "following finalized blocks failed, resubscribing");
                 }
                 sleep(delay).await;
-                failures += 1;
             }
         }
     }
@@ -92,7 +107,7 @@ async fn follow_once<T: Transport>(
         let event = match timeout(recovery_timeout, notifications.next()).await {
             Ok(Some(Ok(event))) => event,
             Ok(Some(Err(error))) => {
-                warn!(error:%; "chainHead_v1_follow failed, resubscribing");
+                warn!(error:% = error.as_chain(); "chainHead_v1_follow failed, resubscribing");
                 return Ok(tip.is_some());
             }
             Ok(None) => {
@@ -127,6 +142,12 @@ async fn follow_once<T: Transport>(
                 finalized_block_hashes,
             } => {
                 let hashes = block_hashes(finalized_block_hashes)?;
+                // A node can report the blocks again that its initialized event ended with. Only
+                // those after the tip count on from its height.
+                let reported = tip
+                    .and_then(|tip| hashes.iter().position(|hash| *hash == tip.hash))
+                    .map_or(0, |position| position + 1);
+                let hashes = &hashes[reported..];
                 if let (Some(BlockRef { height, .. }), false) = (tip, hashes.is_empty()) {
                     let height = BlockNumber::try_from(hashes.len())
                         .ok()
@@ -135,7 +156,7 @@ async fn follow_once<T: Transport>(
                             height,
                             count: hashes.len(),
                         })?;
-                    let finalized_tip = finalized_window(&hashes, height)?;
+                    let finalized_tip = finalized_window(hashes, height)?;
                     tip = Some(finalized_tip);
                     publish(finalized, finalized_tip);
                 }
@@ -217,12 +238,18 @@ mod tests {
     use crate::{
         domain::BlockRef,
         infra::subxt_node::rpc::{Call, NodeRpc, ReconnectPolicy, method, testing::FakeNode},
-        pipeline::sourcing::{
-            Error,
-            finalized::{finalized_window, follow_finalized},
+        pipeline::{
+            metric,
+            sourcing::{
+                Error,
+                finalized::{finalized_window, follow_finalized},
+            },
         },
+        testing::{capture_logs, logged, metric as value_of},
     };
     use indexer_common::domain::{BlockHash, BlockNumber, ByteArray};
+    use log::Level;
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use parity_scale_codec::Encode;
     use parking_lot::Mutex;
     use serde_json::{Value, json};
@@ -278,6 +305,90 @@ mod tests {
             unpinned,
             vec![json!([hex(1), hex(2)]), json!([hex(3)]), json!([hex(4)])]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_finalized_blocks_keep_their_heights() {
+        // After `initialized` up to 2, a node can report 2 again, alone or with the next block.
+        let cases = [
+            vec![vec![2], vec![3]],
+            vec![vec![2, 3]],
+            vec![vec![1, 2, 3]],
+        ];
+        for events in cases {
+            let calls = Arc::new(Mutex::new(vec![]));
+            let finalized = events.iter().map(|blocks| {
+                let hashes = blocks.iter().copied().map(hex).collect::<Vec<_>>();
+                json!({ "event": "finalized", "finalizedBlockHashes": hashes, "prunedBlockHashes": [] })
+            });
+            let notifications =
+                [json!({ "event": "initialized", "finalizedBlockHashes": [hex(1), hex(2)] })]
+                    .into_iter()
+                    .chain(finalized)
+                    .collect();
+            let node = Arc::new(node(calls.clone()).with_subscriptions(vec![notifications]));
+            let rpc = node_rpc(node.clone());
+            let (sender, mut receiver) = watch::channel(None);
+
+            let task = task::spawn(async move {
+                follow_finalized(&rpc, Duration::from_secs(5), &sender).await
+            });
+            let tip = latest(&mut receiver, 3).await;
+            // Nothing moves it further.
+            sleep(Duration::from_secs(1)).await;
+            let last = receiver.borrow().expect("finalized").height;
+            task.abort();
+
+            assert_eq!((tip.hash, last), (hash(3), 3), "{events:?}");
+            assert_eq!(node.subscribes(), 1, "{events:?}");
+            let headers = calls
+                .lock()
+                .iter()
+                .filter(|call| call.method == method::ARCHIVE_HEADER)
+                .count();
+            assert_eq!(headers, 1, "{events:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_in_a_row_become_an_error() {
+        // Stopped three times before a finalized block, twice with an unreadable event, then
+        // following. Every third failure in a row is an error.
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        capture_logs();
+        let stop = || vec![json!({ "event": "stop" })];
+        let unreadable = || vec![json!({ "event": "initialized" })];
+        let follow = |n| vec![json!({ "event": "initialized", "finalizedBlockHashes": [hex(n)] })];
+        let calls = Arc::new(Mutex::new(vec![]));
+        let node = node(calls).with_subscriptions(vec![
+            stop(),
+            stop(),
+            stop(),
+            unreadable(),
+            unreadable(),
+            follow(2),
+        ]);
+        let rpc = node_rpc(Arc::new(node));
+        let (sender, mut receiver) = watch::channel(None);
+
+        let task =
+            task::spawn(
+                async move { follow_finalized(&rpc, Duration::from_secs(5), &sender).await },
+            );
+        latest(&mut receiver, 2).await;
+        task.abort();
+
+        let errors = logged(Level::Error);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("failures=3"), "{errors:?}");
+        let cause = "cannot decode a chainHead_v1_follow event: missing field";
+        let unreadable = logged(Level::Warn)
+            .into_iter()
+            .filter(|warning| warning.contains(cause))
+            .count();
+        assert_eq!(unreadable, 2);
+        assert_eq!(value_of(&recorder, metric::SOURCE_ERROR_COUNT), Some(5.0));
     }
 
     #[tokio::test(start_paused = true)]

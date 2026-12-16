@@ -16,7 +16,10 @@
 //! and counts every call.
 
 use futures::{StreamExt, TryStreamExt, future::try_join_all};
-use indexer_common::domain::{BlockHash, BlockNumber};
+use indexer_common::{
+    domain::{BlockHash, BlockNumber},
+    error::StdErrorExt,
+};
 use log::{debug, error, info, warn};
 use metrics::{counter, gauge};
 use serde_json::Value;
@@ -26,7 +29,7 @@ use std::{
     slice,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -223,7 +226,7 @@ impl ReconnectPolicy {
                     gauge!(metric::UNREACHABLE_SECONDS).set(lost.elapsed().as_secs_f64());
                     if self.escalates(attempts) {
                         error!(
-                            error:%,
+                            error:% = error.as_chain(),
                             attempts,
                             unreachable_for:? = lost.elapsed();
                             "node unreachable, still retrying"
@@ -280,6 +283,9 @@ pub struct NodeRpc<T> {
     batch_size: NonZeroUsize,
     batches_in_flight: NonZeroUsize,
     in_flight: Arc<Semaphore>,
+    /// The most calls per batch of [Self::batch_in_parts]: the batch size, halved whenever the node
+    /// refused a batch of this size.
+    part_size: Arc<AtomicUsize>,
     subscriptions: Arc<Semaphore>,
     reconnect_policy: ReconnectPolicy,
     /// The generation of the connection, incremented by each reconnect. Calls read it without a
@@ -301,6 +307,7 @@ impl<T> Clone for NodeRpc<T> {
             batch_size: self.batch_size,
             batches_in_flight: self.batches_in_flight,
             in_flight: self.in_flight.clone(),
+            part_size: self.part_size.clone(),
             subscriptions: self.subscriptions.clone(),
             reconnect_policy: self.reconnect_policy,
             connection: self.connection.clone(),
@@ -323,6 +330,7 @@ impl<T: Transport> NodeRpc<T> {
             batch_size,
             batches_in_flight,
             in_flight: Arc::new(Semaphore::new(batches_in_flight.get())),
+            part_size: Arc::new(AtomicUsize::new(batch_size.get())),
             subscriptions: Arc::new(Semaphore::new(MAX_SUBSCRIPTIONS)),
             reconnect_policy,
             connection: Default::default(),
@@ -331,6 +339,7 @@ impl<T: Transport> NodeRpc<T> {
             counters: Default::default(),
         };
         gauge!(metric::CONNECTED).set(1.0);
+        gauge!(metric::UNREACHABLE_SECONDS).set(0.0);
 
         rpc
     }
@@ -350,13 +359,31 @@ impl<T: Transport> NodeRpc<T> {
         self.batch_size
     }
 
+    pub(crate) fn reconnect_policy(&self) -> ReconnectPolicy {
+        self.reconnect_policy
+    }
+
     /// Send the calls in batches of at most the batch size; one [CallResult] per call, in order.
     pub async fn batch(&self, batch: Batch) -> Result<Vec<CallResult>, Error> {
         let chunks = batch
             .0
             .chunks(self.batch_size.get())
-            .map(|calls| self.send(calls));
+            .map(|calls| self.send(calls, None));
         let results = try_join_all(chunks).await?;
+
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Like [Self::batch], for calls that need not be answered together: where the node refuses a
+    /// batch, e.g. for the size of its reply, its calls are sent again in halves, down to single
+    /// calls. Later calls keep to the smaller size, as a refusal ends the connection and with it
+    /// every other request, so that the caller may fail, and retry, before the halves are answered.
+    pub(crate) async fn batch_in_parts(&self, batch: Batch) -> Result<Vec<CallResult>, Error> {
+        let parts = batch
+            .0
+            .chunks(self.part_size.load(Ordering::SeqCst))
+            .map(|calls| self.send_in_parts(calls));
+        let results = try_join_all(parts).await?;
 
         Ok(results.into_iter().flatten().collect())
     }
@@ -365,7 +392,7 @@ impl<T: Transport> NodeRpc<T> {
     pub async fn call<R: serde::de::DeserializeOwned>(&self, call: Call) -> Result<R, Error> {
         let method = call.method;
         let result = self
-            .send(slice::from_ref(&call))
+            .send(slice::from_ref(&call), None)
             .await?
             .pop()
             .expect("one result per call")
@@ -389,7 +416,7 @@ impl<T: Transport> NodeRpc<T> {
             .await
             .expect("subscriptions semaphore is not closed");
         let Subscription { id, notifications } = self
-            .recovering(1, || {
+            .recovering(1, None, || {
                 self.transport
                     .subscribe(method, params.clone(), unsubscribe)
             })
@@ -432,7 +459,32 @@ impl<T: Transport> NodeRpc<T> {
         }
     }
 
-    async fn send(&self, calls: &[Call]) -> Result<Vec<CallResult>, Error> {
+    /// Send the calls one part after the other, each of at most the part size at that time.
+    async fn send_in_parts(&self, calls: &[Call]) -> Result<Vec<CallResult>, Error> {
+        let mut results = Vec::with_capacity(calls.len());
+
+        while results.len() < calls.len() {
+            let left = &calls[results.len()..];
+            let part_size = self.part_size.load(Ordering::SeqCst);
+            let part = &left[..part_size.min(left.len())];
+            match self.send(part, Some(part_size)).await {
+                Ok(answered) => results.extend(answered),
+                // The part size is now smaller.
+                Err(Error::BatchRejected { .. }) if part.len() > 1 => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Send the calls as one batch. `part_size` is the part size they were cut to, if they can be
+    /// sent in smaller batches.
+    async fn send(
+        &self,
+        calls: &[Call],
+        part_size: Option<usize>,
+    ) -> Result<Vec<CallResult>, Error> {
         let _permit = self
             .in_flight
             .acquire()
@@ -440,7 +492,7 @@ impl<T: Transport> NodeRpc<T> {
             .expect("in-flight semaphore is never closed");
 
         let results = self
-            .recovering(calls.len(), || self.transport.batch(calls))
+            .recovering(calls.len(), part_size, || self.transport.batch(calls))
             .await
             .map_err(|source| Error::BatchRejected {
                 batch_size: calls.len(),
@@ -462,12 +514,15 @@ impl<T: Transport> NodeRpc<T> {
     /// every call on the connection, to be retried as well. Losing a freshly made connection again
     /// fails, most likely a proxy refusing the request's size. Every `reconnect_max_attempts`
     /// timeouts in a row of requests of the attempt's size are logged as an error, naming
-    /// `rpc_batch_size` if the attempt sends more than one call.
+    /// `rpc_batch_size` if the attempt sends more than one call. With a `part_size`, several calls
+    /// are not sent again once refused, but fail with the part size halved.
     async fn recovering<R, F: Future<Output = Result<R, TransportError>>>(
         &self,
         calls: usize,
+        part_size: Option<usize>,
         mut attempt: impl FnMut() -> F,
     ) -> Result<R, TransportError> {
+        let part_size = part_size.filter(|_| calls > 1);
         let mut reconnected = false;
 
         loop {
@@ -477,8 +532,16 @@ impl<T: Transport> NodeRpc<T> {
                     self.timeouts.lock().remove(&calls);
                     return Ok(value);
                 }
-                Err(error @ TransportError::Disconnected(_)) if !reconnected => {
-                    self.reconnect(connection, error).await;
+                Err(error @ TransportError::Refused(_)) if let Some(part_size) = part_size => {
+                    // Before any await: the caller may drop this call while it reconnects.
+                    self.halve_part_size(part_size, &error);
+                    self.reconnect(connection, &error).await;
+                    return Err(error);
+                }
+                Err(error @ (TransportError::Disconnected(_) | TransportError::Refused(_)))
+                    if !reconnected =>
+                {
+                    self.reconnect(connection, &error).await;
                     reconnected = true;
                 }
                 Err(error @ TransportError::Timeout(_)) => {
@@ -491,29 +554,49 @@ impl<T: Transport> NodeRpc<T> {
                     if self.reconnect_policy.escalates(timeouts) {
                         if calls > 1 {
                             error!(
-                                error:%,
+                                error:% = error.as_chain(),
                                 calls,
                                 timeouts;
                                 "node keeps timing out; if it answers smaller batches, lower \
                                  rpc_batch_size"
                             );
                         } else {
-                            error!(error:%, timeouts; "node keeps timing out");
+                            error!(error:% = error.as_chain(), timeouts; "node keeps timing out");
                         }
                     }
-                    self.reconnect(connection, error).await
+                    self.reconnect(connection, &error).await
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if let Some(part_size) = part_size {
+                        self.halve_part_size(part_size, &error);
+                    }
+                    return Err(error);
+                }
             }
+        }
+    }
+
+    /// Halve the part size after a batch cut to `part_size` was refused, unless that is done: the
+    /// batches in flight with the refused one fail with it.
+    fn halve_part_size(&self, part_size: usize, error: &TransportError) {
+        let halved = part_size / 2;
+        if self.part_size.fetch_min(halved, Ordering::SeqCst) > halved {
+            warn!(
+                error:% = error.as_chain(),
+                refused = part_size,
+                calls = halved;
+                "the node refused a batch, asking for blocks in smaller ones until a restart; its \
+                 limits may be too low for rpc_batch_size, see its --rpc-max-response-size"
+            );
         }
     }
 
     /// Replace the connection of the given generation after it was lost, unless another call has
     /// already replaced it; retried until the node is reachable again.
-    async fn reconnect(&self, connection: u64, error: TransportError) {
+    async fn reconnect(&self, connection: u64, error: &TransportError) {
         let _reconnecting = self.reconnecting.lock().await;
         if self.connection.load(Ordering::SeqCst) == connection {
-            warn!(error:%; "node connection lost, reconnecting");
+            warn!(error:% = error.as_chain(); "node connection lost, reconnecting");
             counter!(metric::RECONNECT_COUNT).increment(1);
             gauge!(metric::CONNECTED).set(0.0);
             let lost = Instant::now();

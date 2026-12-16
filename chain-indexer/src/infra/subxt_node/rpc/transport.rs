@@ -23,6 +23,7 @@ use jsonrpsee::{
         },
         params::{ArrayParams, BatchRequestBuilder},
     },
+    types::{Id, InvalidRequestId},
     ws_client::{PingConfig, RpcService, RpcServiceBuilder, WsClient, WsClientBuilder},
 };
 use serde_json::Value;
@@ -63,6 +64,10 @@ pub enum TransportError {
     /// The connection to the node is lost.
     #[error("node connection lost")]
     Disconnected(#[source] BoxError),
+    /// The node refused a request sent on the connection, naming none: so it answers a batch whose
+    /// reply exceeds its limit. That ends the connection, for every request on it.
+    #[error("the node refused a request as a whole, which ended the connection")]
+    Refused(#[source] BoxError),
     /// The node did not answer within the request timeout.
     #[error("no answer from the node in time")]
     Timeout(#[source] BoxError),
@@ -129,8 +134,16 @@ impl WsTransport {
             .map_err(|error| TransportError::Disconnected(error.into()))
     }
 
-    async fn client(&self) -> Arc<WsClient<RpcService>> {
-        self.client.read().await.clone()
+    /// The client, if its connection is not lost: a lost one fails every later request with the
+    /// error that ended it, which may be the refusal of another request.
+    async fn client(&self) -> Result<Arc<WsClient<RpcService>>, TransportError> {
+        let client = self.client.read().await.clone();
+        if client.is_connected() {
+            Ok(client)
+        } else {
+            let error = client.on_disconnect().await;
+            Err(TransportError::Disconnected(error.into()))
+        }
     }
 }
 
@@ -145,7 +158,7 @@ impl Transport for WsTransport {
 
         let response: BatchResponse<Value> = self
             .client()
-            .await
+            .await?
             .batch_request(batch)
             .await
             .map_err(transport_error)?;
@@ -171,7 +184,7 @@ impl Transport for WsTransport {
     ) -> Result<Subscription, TransportError> {
         let subscription = self
             .client()
-            .await
+            .await?
             .subscribe::<Value, _>(method, array_params(&params), unsubscribe)
             .await
             .map_err(transport_error)?;
@@ -209,8 +222,20 @@ fn array_params(params: &[Value]) -> ArrayParams {
 fn transport_error(error: ClientError) -> TransportError {
     use ClientError::*;
     match error {
+        RestartNeeded(ref cause) if names_no_request(cause) => {
+            TransportError::Refused(error.into())
+        }
         RestartNeeded(_) | Transport(_) => TransportError::Disconnected(error.into()),
         RequestTimeout => TransportError::Timeout(error.into()),
         error => TransportError::Other(error.into()),
     }
+}
+
+/// Whether the client gave the connection up over an answer with a null request ID.
+fn names_no_request(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::InvalidRequestId(InvalidRequestId::NotPendingRequest(id))
+            if *id == Id::Null.to_string()
+    )
 }

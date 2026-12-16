@@ -49,13 +49,15 @@ const-hex = { workspace = true }
 criterion = { workspace = true }
 fs_extra  = { workspace = true }
 indexer-common = { path = "../indexer-common", features = [ "testing" ] }
+metrics-exporter-prometheus = { workspace = true }
 reqwest   = { workspace = true, features = [ "json", "rustls" ] }
 serde     = { workspace = true, features = [ "derive" ] }
 serde_json = { workspace = true }
 tempfile  = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = [ "postgres" ] }
-tokio     = { workspace = true, features = [ "test-util" ] }
+tokio     = { workspace = true, features = [ "net", "test-util" ] }
+tokio-tungstenite = { workspace = true }
 walkdir   = { workspace = true }
 # SPIKE — REMOVE BEFORE MERGE, together with tests/contract_state_arena.rs: the spike reaches
 # into the ledger arena directly, which production chain-indexer code does not.

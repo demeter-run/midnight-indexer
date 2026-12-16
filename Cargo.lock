@@ -1378,6 +1378,7 @@ dependencies = [
  "jsonrpsee",
  "log",
  "metrics",
+ "metrics-exporter-prometheus",
  "midnight-coin-structure 2.0.2",
  "midnight-coin-structure 3.0.1",
  "midnight-onchain-runtime 3.1.2",
@@ -1400,6 +1401,7 @@ dependencies = [
  "testcontainers-modules",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "trait-variant",
  "walkdir",
 ]
