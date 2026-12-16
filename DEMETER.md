@@ -41,6 +41,19 @@ This branch tracks the upstream release tag **`v4.4.200-rc.1`** of
   ledger DB reads its stored nodes with `OnDiskObject::deserialize_stored`, as
   storage-core asks of a database from 1.2.5 on. Drop all of this once
   upstream's final 4.4.200 is merged, if it supports this node.
+- **Batched block sourcing**, upstream pull request
+  [#1640](https://github.com/midnightntwrk/midnight-indexer/pull/1640) (commit
+  `9e3fc8f2`, cherry-picked with its original author). The chain indexer fetches
+  blocks in batches, ahead of indexing, and decodes them on other threads; see
+  "Block sourcing" in `docs/architecture.md`. It reads the node through the
+  `archive_v1_*` methods only, so the node must run with
+  `--state-pruning archive`, and the indexer refuses to start without them.
+  The commit sits on upstream's support for node 3.0, which this branch does not
+  have: `runtimes/v3_0_0.rs` and the tests recorded on that runtime are left
+  out, and `runtimes/v2_1_300.rs` takes the form the commit gives the other
+  runtime modules. The BABE code it brings is kept as it is, though no runtime
+  supported here reaches it. Drop this change once an upstream tag has the
+  commit.
 - **Workflows.** Upstream's workflows are removed: they target upstream's
   registries and runners. `.github/workflows/fork-image.yaml` builds
   `indexer-standalone` for linux/amd64 and linux/arm64 and, on a push to this
