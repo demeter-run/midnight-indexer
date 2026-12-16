@@ -176,19 +176,7 @@ async fn lost_websocket_is_replaced() {
 
 #[tokio::test]
 async fn batch_refused_on_a_websocket_is_sent_in_parts() {
-    // A node answers a batch with too large a reply with one error, with a null ID.
-    let node = WsNode::start(up(), |_, message| {
-        if message.as_array().is_some_and(|calls| calls.len() > 2) {
-            Some(vec![json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32011, "message": "The batch response was too large" },
-            })])
-        } else {
-            Some(answers(message))
-        }
-    })
-    .await;
+    let node = WsNode::start(up(), refusing_three_calls).await;
     let rpc = ws_rpc(&node).await;
 
     let results = rpc
@@ -209,6 +197,28 @@ async fn batch_refused_on_a_websocket_is_sent_in_parts() {
     assert!(
         matches!(error, Error::BatchRejected { batch_size: 3, .. }),
         "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn refusal_is_not_reported_for_later_requests() {
+    // It would count against requests the node never saw, and halve the part size for each.
+    let node = WsNode::start(up(), refusing_three_calls).await;
+    let transport = WsTransport::new(&node.url, HeaderMap::new())
+        .await
+        .expect("the node is up");
+    let calls = (0..3).map(hash_by_height).collect::<Vec<_>>();
+
+    let refused = transport.batch(&calls).await;
+    assert!(
+        matches!(refused, Err(TransportError::Refused(_))),
+        "{refused:?}"
+    );
+
+    let lost = transport.batch(&calls[..1]).await;
+    assert!(
+        matches!(lost, Err(TransportError::Disconnected(_))),
+        "{lost:?}"
     );
 }
 
@@ -643,6 +653,19 @@ fn answers(message: &Value) -> Vec<Value> {
                 "params": { "subscription": "storage-1", "result": { "event": "storageDone" } },
             }),
         ],
+    }
+}
+
+/// The answers of a node whose limit a reply to three calls exceeds: one error, with a null ID.
+fn refusing_three_calls(_connection: usize, message: &Value) -> Option<Vec<Value>> {
+    if message.as_array().is_some_and(|calls| calls.len() > 2) {
+        Some(vec![json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32011, "message": "The batch response was too large" },
+        })])
+    } else {
+        Some(answers(message))
     }
 }
 
