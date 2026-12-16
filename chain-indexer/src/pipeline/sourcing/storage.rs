@@ -465,7 +465,7 @@ mod tests {
         let d_parameter = (3u16, 5u16).encode();
         let terms_and_conditions = ([9u8; 32], b"https://example.com".to_vec()).encode();
 
-        for (node_version, metadata) in metadata() {
+        for (node_version, metadata) in supported_metadata() {
             let storage_ty = |StorageItem { pallet, entry, .. }| {
                 let entry = metadata
                     .pallet_by_name(pallet)
@@ -544,7 +544,7 @@ mod tests {
 
         // Each key is that of the storage prefix and entry name of every runtime that has the
         // item, and some runtime has each.
-        let mut metadata = metadata();
+        let mut metadata = supported_metadata();
         // No supported runtime has Babe.Authorities, but this pre-release of 2.1.0 does.
         metadata.push(metadata_of("2.1.0-2e92c4ae642c"));
         for StorageItem { pallet, entry, key } in ALL {
@@ -665,6 +665,13 @@ mod tests {
             .filter(|v| !v.is_empty())
             .map(metadata_of)
             .collect()
+    }
+
+    /// [metadata], and that of 2.1.101, whose runtime NODE_VERSIONS no longer lists.
+    fn supported_metadata() -> Vec<(String, Metadata)> {
+        let mut metadata = metadata();
+        metadata.push(metadata_of("2.1.101"));
+        metadata
     }
 
     /// The node version and the metadata of its runtime in `.node`.

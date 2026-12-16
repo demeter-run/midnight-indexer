@@ -276,7 +276,7 @@ impl Chain {
                         let terms = ([system_parameters; 32], b"https://example.com".to_vec());
                         Some(json!({ "event": "storage", "key": item["key"], "value": hex(terms.encode()) }))
                     }
-                } else if is(CNIGHT_MAPPINGS[1]) {
+                } else if CNIGHT_MAPPINGS.into_iter().any(is) {
                     let mut key = key.clone();
                     key.push(7);
                     Some(json!({ "event": "storage", "key": hex(key), "value": "0x05" }))

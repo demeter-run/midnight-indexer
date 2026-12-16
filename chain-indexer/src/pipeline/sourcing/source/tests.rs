@@ -15,8 +15,10 @@ use crate::pipeline::sourcing::{
     Block::*,
     Error, MetadataCache, metadata_spec_version,
     source::{authority_set, source},
-    storage::{AURA_AUTHORITIES, BABE_AUTHORITIES, StorageItem},
-    tests::chain::{Chain, SPEC_VERSION, SPEC_VERSION_1_0, hash, hashes, hex, node_rpc},
+    storage::{AURA_AUTHORITIES, BABE_AUTHORITIES, CNIGHT_MAPPINGS, StorageItem},
+    tests::chain::{
+        Chain, SPEC_VERSION, SPEC_VERSION_1_0, bytes_of, hash, hashes, height_of, hex, node_rpc,
+    },
 };
 use indexer_common::domain::{BlockNumber, ByteVec};
 use parity_scale_codec::Encode;
@@ -46,7 +48,14 @@ async fn source_from_genesis() {
     assert_eq!(*genesis_hash, hash(0));
     assert_eq!(**state_key, hash(0).0.to_vec().encode());
     assert_eq!(**ledger_state, [0xab, 0xcd]);
-    assert_eq!(cnight_mappings.len(), 1);
+    // The mappings of both items: a runtime has one or the other.
+    let mapped = |item: StorageItem| {
+        cnight_mappings
+            .iter()
+            .filter(|(key, _)| key.starts_with(&item.key))
+            .count()
+    };
+    assert_eq!(CNIGHT_MAPPINGS.map(mapped), [1, 1]);
 
     for (n, block) in chunk.iter().enumerate().skip(1) {
         let n = n as BlockNumber;
@@ -75,6 +84,39 @@ async fn source_from_genesis() {
     // Metadata is fetched once for the whole run; `Core_version` never.
     assert_eq!(chain.calls_of("Metadata_metadata_at_version").len(), 1);
     assert!(chain.calls_of("Core_version").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_answered_out_of_order() {
+    // The lower a block, the later its storage is answered.
+    let (_, node) = Chain::default().node();
+    let node = node.with_subscription_delay_for(|params| {
+        let height = height_of(&bytes_of(&params[0]));
+        Duration::from_millis(u64::from(100 - height))
+    });
+    let rpc = node_rpc(Arc::new(node), 64, 4);
+
+    let chunk = source(
+        &rpc,
+        &MetadataCache::default(),
+        1,
+        &hashes(1..=8),
+        Some(hash(0)),
+        false,
+    )
+    .await
+    .expect("chunk is sourced");
+
+    for (block, n) in chunk.iter().zip(1..) {
+        let Block {
+            state_key, events, ..
+        } = block
+        else {
+            panic!("block {n} is not genesis");
+        };
+        assert_eq!(**state_key, hash(n).0.to_vec().encode(), "block {n}");
+        assert_eq!(**events, hash(n).0, "block {n}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

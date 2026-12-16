@@ -28,7 +28,7 @@ use crate::{
         },
         sourcing::{
             self, Runtime, metadata_spec_version,
-            storage::{AURA_AUTHORITIES, BABE_AUTHORITIES},
+            storage::{AURA_AUTHORITIES, BABE_AUTHORITIES, CNIGHT_MAPPINGS},
         },
     },
 };
@@ -75,6 +75,82 @@ fn decode_round_trip() {
             assert_eq!(decoded[field], *expected, "{name}: {field}");
         }
     }
+}
+
+#[test]
+fn genesis_registrations_from_storage() {
+    // Two of the registrations in the genesis of the public preprod network, from its chain spec:
+    // storage key after the item's prefix, and value. The recorded genesis blocks have none; that of
+    // mainnet runs the same runtime, 22000.
+    let mappings = [
+        (
+            "0d6c2b088fe77711caaf2f622b2d07a0e0caa77b3208030311f2126796afc857058265e348c693f7da2ea9e7ac",
+            "04e0caa77b3208030311f2126796afc857058265e348c693f7da2ea9e7ac84736f6af997418f523640f515f8e8d2a2f5297bf214cc5152c9fd7471542f31b6ed51b5191358e1989b9ea6ec2bacac790f7be0fe6dec016c5f4a02407109de6ad50000",
+        ),
+        (
+            "321c5a3f067ce2193ea0fce33537d087e011a6ab159ef693bce791f19940cdc767b850dacae863f868d32867c6",
+            "04e011a6ab159ef693bce791f19940cdc767b850dacae863f868d32867c68473abf36afe6eb29ca1c88e139dec25a918354b14e9dcf8d7ec4eff6725870f2a6751d46dbb8a652e6ac421ec3f9729c1193862f9202123bb17a937546637baf5a80000",
+        ),
+    ];
+    let mut genesis = fixture_block("mainnet-genesis");
+    let sourcing::Block::Genesis {
+        cnight_mappings, ..
+    } = &mut genesis
+    else {
+        panic!("mainnet-genesis is genesis");
+    };
+    *cnight_mappings = mappings
+        .iter()
+        .map(|(key, value)| {
+            let key = [
+                &CNIGHT_MAPPINGS[0].key[..],
+                &const_hex::decode(key).unwrap(),
+            ]
+            .concat();
+            (key.into(), const_hex::decode(value).unwrap().into())
+        })
+        .collect();
+
+    let decoded = node::Block::try_from(genesis).expect("genesis decodes");
+
+    // Cardano reward address, dust address, and the UTxO of the registration.
+    let expected = [
+        (
+            "e0caa77b3208030311f2126796afc857058265e348c693f7da2ea9e7ac",
+            "736f6af997418f523640f515f8e8d2a2f5297bf214cc5152c9fd7471542f31b6ed",
+            "51b5191358e1989b9ea6ec2bacac790f7be0fe6dec016c5f4a02407109de6ad5",
+        ),
+        (
+            "e011a6ab159ef693bce791f19940cdc767b850dacae863f868d32867c6",
+            "73abf36afe6eb29ca1c88e139dec25a918354b14e9dcf8d7ec4eff6725870f2a67",
+            "51d46dbb8a652e6ac421ec3f9729c1193862f9202123bb17a937546637baf5a8",
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(stake_key, dust_address, utxo_id)| {
+        let hex = |digits: &str| format!("0x{digits}");
+        let (stake_key, dust_address) = (hex(stake_key), hex(dust_address));
+        [
+            json!({ "registration": [&stake_key, &dust_address] }),
+            json!({ "mapping_added": [stake_key, dust_address, hex(utxo_id), 0] }),
+        ]
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(
+        render(&decoded)["dust_registration_events"],
+        Value::from(expected)
+    );
+    let positions = decoded
+        .dust_registration_events
+        .iter()
+        .map(|(phase, index, _)| (format!("{phase:?}"), *index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions,
+        (0..4)
+            .map(|index| ("Initialization".to_owned(), index))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
