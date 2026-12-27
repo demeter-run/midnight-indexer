@@ -751,7 +751,14 @@ mod tests {
     use tokio::{net::TcpListener, time::timeout};
     use tokio_tungstenite::{
         MaybeTlsStream, WebSocketStream, connect_async,
-        tungstenite::{self, client::IntoClientRequest},
+        tungstenite::{
+            self,
+            client::IntoClientRequest,
+            protocol::frame::{
+                Frame,
+                coding::{Data, OpCode},
+            },
+        },
     };
 
     /// An API configuration, with `wallet_operations` left out when `None`.
@@ -905,14 +912,9 @@ mod tests {
             .0
     }
 
-    async fn assert_ws_connection_ack(address: SocketAddr) {
-        let mut socket = connect_ws(address, "graphql-transport-ws").await;
-        socket
-            .send(tungstenite::Message::Text(
-                r#"{"type":"connection_init"}"#.into(),
-            ))
-            .await
-            .expect("connection_init can be sent");
+    async fn expect_ws_connection_ack(
+        socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    ) {
         let reply = timeout(WS_REPLY_TIMEOUT, socket.next())
             .await
             .expect("server replies in time")
@@ -922,6 +924,30 @@ mod tests {
             reply,
             tungstenite::Message::Text(r#"{"type":"connection_ack"}"#.into())
         );
+    }
+
+    async fn expect_ws_rejected(
+        socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+        label: &str,
+    ) {
+        let reply = timeout(WS_REPLY_TIMEOUT, socket.next())
+            .await
+            .expect("server closes in time");
+        assert!(
+            !matches!(reply, Some(Ok(tungstenite::Message::Text(_)))),
+            "{label} must not succeed: {reply:?}"
+        );
+    }
+
+    async fn assert_ws_connection_ack(address: SocketAddr) {
+        let mut socket = connect_ws(address, "graphql-transport-ws").await;
+        socket
+            .send(tungstenite::Message::Text(
+                r#"{"type":"connection_init"}"#.into(),
+            ))
+            .await
+            .expect("connection_init can be sent");
+        expect_ws_connection_ack(&mut socket).await;
     }
 
     fn nested_raw_value_payload(layers: usize) -> String {
@@ -969,6 +995,28 @@ mod tests {
         assert_ws_connection_ack(address).await;
     }
 
+    async fn send_fragmented_text(
+        socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+        payload: &str,
+        split_at: usize,
+    ) -> Result<(), tungstenite::Error> {
+        let (first, rest) = payload.as_bytes().split_at(split_at);
+        socket
+            .send(tungstenite::Message::Frame(Frame::message(
+                first.to_vec(),
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .await?;
+        socket
+            .send(tungstenite::Message::Frame(Frame::message(
+                rest.to_vec(),
+                OpCode::Data(Data::Continue),
+                true,
+            )))
+            .await
+    }
+
     #[tokio::test]
     async fn ws_message_size_limit_matches_request_body_limit() {
         let limit = 1024;
@@ -983,36 +1031,42 @@ mod tests {
             format!("{prefix}{}{suffix}", " ".repeat(pad))
         };
 
-        // Exact limit succeeds.
+        // Exact single-frame limit succeeds.
         let mut ok_socket = connect_ws(address, "graphql-transport-ws").await;
         ok_socket
             .send(tungstenite::Message::Text(make_padded_init(limit).into()))
             .await
             .expect("at-limit message can be sent");
-        let ack = timeout(WS_REPLY_TIMEOUT, ok_socket.next())
-            .await
-            .expect("server replies in time")
-            .expect("connection stays open")
-            .expect("reply is valid");
-        assert_eq!(
-            ack,
-            tungstenite::Message::Text(r#"{"type":"connection_ack"}"#.into())
-        );
+        expect_ws_connection_ack(&mut ok_socket).await;
 
-        // One byte over the limit is rejected.
+        // One byte over the single-frame limit is rejected.
         let mut over_socket = connect_ws(address, "graphql-transport-ws").await;
         let _ = over_socket
             .send(tungstenite::Message::Text(
                 make_padded_init(limit + 1).into(),
             ))
             .await;
-        let reply = timeout(WS_REPLY_TIMEOUT, over_socket.next())
+        expect_ws_rejected(&mut over_socket, "oversized WebSocket frame").await;
+
+        // Fragmented message within both frame and aggregate message limits succeeds.
+        let mut frag_ok_socket = connect_ws(address, "graphql-transport-ws").await;
+        send_fragmented_text(&mut frag_ok_socket, &make_padded_init(limit), limit / 2)
             .await
-            .expect("server closes in time");
-        assert!(
-            !matches!(reply, Some(Ok(tungstenite::Message::Text(_)))),
-            "oversized WebSocket message must not succeed: {reply:?}"
-        );
+            .expect("at-limit fragmented message can be sent");
+        expect_ws_connection_ack(&mut frag_ok_socket).await;
+
+        // Fragmented message whose individual frames are each well below `limit` but whose
+        // aggregate length is `limit + 1` must be rejected by `max_message_size`.
+        let mut frag_over_socket = connect_ws(address, "graphql-transport-ws").await;
+        let frag_over = make_padded_init(limit + 1);
+        let first_len = limit / 2 + 1;
+        assert!(first_len < limit && frag_over.len() - first_len < limit);
+        let _ = send_fragmented_text(&mut frag_over_socket, &frag_over, first_len).await;
+        expect_ws_rejected(
+            &mut frag_over_socket,
+            "oversized fragmented WebSocket message",
+        )
+        .await;
 
         // Compressed payload whose wire length fits within the limit but whose inflated size
         // exceeds it is also rejected.
@@ -1027,13 +1081,7 @@ mod tests {
         let _ = deflate_socket
             .send(tungstenite::Message::Binary(compressed.into()))
             .await;
-        let reply = timeout(WS_REPLY_TIMEOUT, deflate_socket.next())
-            .await
-            .expect("server closes in time");
-        assert!(
-            !matches!(reply, Some(Ok(tungstenite::Message::Text(_)))),
-            "oversized inflated WebSocket message must not succeed: {reply:?}"
-        );
+        expect_ws_rejected(&mut deflate_socket, "oversized inflated WebSocket message").await;
 
         assert_ws_connection_ack(address).await;
     }
