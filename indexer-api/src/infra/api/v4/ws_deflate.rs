@@ -110,17 +110,25 @@ const MIN_COMPRESS_LEN: usize = 256;
 
 /// Upper bound for inflated client-to-server payloads (decompression bomb guard); aligned with
 /// the default HTTP `request_body_limit`.
-const MAX_INFLATED_LEN: usize = 1024 * 1024;
+pub(super) const MAX_INFLATED_LEN: usize = 1024 * 1024;
 
 /// Wraps a WebSocket such that outbound text messages are zlib-compressed into binary frames and
 /// inbound binary frames are inflated back into text messages.
 pub struct DeflateWebSocket<S> {
     inner: S,
+    max_inflated_len: usize,
 }
 
 impl<S> DeflateWebSocket<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner }
+        Self::with_max_inflated_len(inner, MAX_INFLATED_LEN)
+    }
+
+    pub fn with_max_inflated_len(inner: S, max_inflated_len: usize) -> Self {
+        Self {
+            inner,
+            max_inflated_len,
+        }
     }
 }
 
@@ -131,9 +139,10 @@ where
     type Item = Result<Message, axum::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let max_inflated_len = self.max_inflated_len;
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(Message::Binary(data)))) => Poll::Ready(Some(
-                inflate_capped(&data)
+                inflate_capped(&data, max_inflated_len)
                     .map(|text| Message::Text(text.into()))
                     .map_err(axum::Error::new),
             )),
@@ -180,8 +189,8 @@ enum InflateError {
     #[error("cannot inflate WebSocket payload")]
     Inflate(#[from] std::io::Error),
 
-    #[error("inflated WebSocket payload exceeds {MAX_INFLATED_LEN} bytes")]
-    TooLarge,
+    #[error("inflated WebSocket payload exceeds {0} bytes")]
+    TooLarge(usize),
 
     #[error("inflated WebSocket payload is not valid UTF-8")]
     Utf8(#[from] std::string::FromUtf8Error),
@@ -196,14 +205,14 @@ fn compress(payload: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn inflate_capped(payload: &[u8]) -> Result<String, InflateError> {
+fn inflate_capped(payload: &[u8], max_inflated_len: usize) -> Result<String, InflateError> {
     let mut inflated = Vec::new();
     ZlibDecoder::new(payload)
-        .take(MAX_INFLATED_LEN as u64 + 1)
+        .take(max_inflated_len as u64 + 1)
         .read_to_end(&mut inflated)?;
 
-    if inflated.len() > MAX_INFLATED_LEN {
-        return Err(InflateError::TooLarge);
+    if inflated.len() > max_inflated_len {
+        return Err(InflateError::TooLarge(max_inflated_len));
     }
 
     Ok(String::from_utf8(inflated)?)
@@ -214,7 +223,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::storage::NoopStorage,
-        infra::api::v4::{graphql_ws, schema_builder},
+        infra::api::v4::{RequestBodyLimit, graphql_ws, schema_builder},
     };
     use axum::{Extension, Router, routing::get};
     use futures::{SinkExt, StreamExt, stream};
@@ -314,19 +323,25 @@ mod tests {
             r#"{"type":"next","id":"1","payload":{"data":{"blocks":{"height":42}}}}"#.repeat(10);
         let compressed = compress(payload.as_bytes()).unwrap();
         assert!(compressed.len() < payload.len());
-        assert_eq!(inflate_capped(&compressed).unwrap(), payload);
+        assert_eq!(
+            inflate_capped(&compressed, MAX_INFLATED_LEN).unwrap(),
+            payload
+        );
     }
 
     #[test]
     fn inflate_rejects_oversized_payload() {
         let bomb = compress(&vec![0u8; MAX_INFLATED_LEN + 1]).unwrap();
-        assert!(matches!(inflate_capped(&bomb), Err(InflateError::TooLarge)));
+        assert!(matches!(
+            inflate_capped(&bomb, MAX_INFLATED_LEN),
+            Err(InflateError::TooLarge(MAX_INFLATED_LEN))
+        ));
     }
 
     #[test]
     fn inflate_rejects_garbage() {
         assert!(matches!(
-            inflate_capped(b"not zlib data"),
+            inflate_capped(b"not zlib data", MAX_INFLATED_LEN),
             Err(InflateError::Inflate(_))
         ));
     }
@@ -335,7 +350,7 @@ mod tests {
     fn inflate_rejects_invalid_utf8() {
         let compressed = compress(&[0xff, 0xfe, 0xfd]).unwrap();
         assert!(matches!(
-            inflate_capped(&compressed),
+            inflate_capped(&compressed, MAX_INFLATED_LEN),
             Err(InflateError::Utf8(_))
         ));
     }
@@ -367,7 +382,9 @@ mod tests {
                 panic!("expected two messages");
             };
             match first {
-                Message::Binary(data) => assert_eq!(inflate_capped(data).unwrap(), large),
+                Message::Binary(data) => {
+                    assert_eq!(inflate_capped(data, MAX_INFLATED_LEN).unwrap(), large)
+                }
                 other => panic!("expected binary frame, got {other:?}"),
             }
             assert!(matches!(second, Message::Text(text) if text.as_str() == small));
@@ -601,7 +618,8 @@ mod tests {
                 "/graphql/ws",
                 get(graphql_ws::<NoopStorage, NoopSubscriber>),
             )
-            .layer(Extension(schema));
+            .layer(Extension(schema))
+            .layer(Extension(RequestBodyLimit(MAX_INFLATED_LEN)));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("listener can be bound");

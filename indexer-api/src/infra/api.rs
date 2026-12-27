@@ -344,6 +344,7 @@ where
         storage,
         subscriber,
         ledger_query_limiter,
+        request_body_limit,
         max_complexity,
         max_depth,
         subscription_config,
@@ -734,13 +735,23 @@ mod tests {
     use axum::{
         body::Body,
         extract::OriginalUri,
-        http::{self, StatusCode, Uri, header},
+        http::{self, HeaderValue, StatusCode, Uri, header},
     };
+    use flate2::{Compression, write::ZlibEncoder};
+    use futures::{SinkExt, StreamExt};
     use indexer_common::domain::{NetworkId, NoopSubscriber};
     use serde_json::{Value, json};
     use std::{
+        io::Write,
+        net::{Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
         sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{self, client::IntoClientRequest},
     };
 
     /// An API configuration, with `wallet_operations` left out when `None`.
@@ -855,5 +866,175 @@ mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             "/api/v4/foo"
         );
+    }
+
+    const WS_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn serve_app(config: Config) -> SocketAddr {
+        let app = make_app_from_config(
+            config,
+            Arc::new(AtomicBool::new(true)),
+            NetworkId::try_from("undeployed").expect("network ID is valid"),
+            NoopStorage,
+            NoopSubscriber,
+            LedgerQueryLimiter::new(NonZeroUsize::MIN),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listener can be bound");
+        let address = listener.local_addr().expect("listener has a local address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        address
+    }
+
+    async fn connect_ws(
+        address: SocketAddr,
+        protocol: &'static str,
+    ) -> WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>> {
+        let mut request = format!("ws://{address}/api/v4/graphql/ws")
+            .into_client_request()
+            .expect("request is valid");
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(protocol),
+        );
+        timeout(WS_REPLY_TIMEOUT, connect_async(request))
+            .await
+            .expect("handshake finishes in time")
+            .expect("handshake succeeds")
+            .0
+    }
+
+    async fn assert_ws_connection_ack(address: SocketAddr) {
+        let mut socket = connect_ws(address, "graphql-transport-ws").await;
+        socket
+            .send(tungstenite::Message::Text(
+                r#"{"type":"connection_init"}"#.into(),
+            ))
+            .await
+            .expect("connection_init can be sent");
+        let reply = timeout(WS_REPLY_TIMEOUT, socket.next())
+            .await
+            .expect("server replies in time")
+            .expect("connection stays open")
+            .expect("reply is valid");
+        assert_eq!(
+            reply,
+            tungstenite::Message::Text(r#"{"type":"connection_ack"}"#.into())
+        );
+    }
+
+    fn nested_raw_value_payload(layers: usize) -> String {
+        let mut nested = "1".to_owned();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', r"\u005c")
+                .replace('"', r"\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    #[tokio::test]
+    async fn ws_deeply_nested_connection_init_gets_error_and_server_lives() {
+        let address = serve_app(config(None)).await;
+
+        let deep_array = format!("{}0{}", "[".repeat(100_000), "]".repeat(100_000));
+        let raw_value_gadget = nested_raw_value_payload(200);
+
+        for (label, payload) in [
+            ("100k nested arrays", deep_array),
+            ("nested RawValue", raw_value_gadget),
+        ] {
+            let mut socket = connect_ws(address, "graphql-transport-ws").await;
+            let init = format!(r#"{{"type":"connection_init","payload":{payload}}}"#);
+            socket
+                .send(tungstenite::Message::Text(init.into()))
+                .await
+                .expect("payload can be sent");
+
+            let reply = timeout(WS_REPLY_TIMEOUT, socket.next())
+                .await
+                .expect("server replies in time")
+                .expect("server sends close frame")
+                .expect("reply is valid");
+            match reply {
+                tungstenite::Message::Close(Some(frame)) => {
+                    assert_eq!(frame.code, 1002u16.into(), "{label}: {frame:?}");
+                }
+                other => panic!("{label}: expected protocol close frame, got {other:?}"),
+            }
+        }
+
+        assert_ws_connection_ack(address).await;
+    }
+
+    #[tokio::test]
+    async fn ws_message_size_limit_matches_request_body_limit() {
+        let limit = 1024;
+        let mut cfg = config(None);
+        cfg.request_body_limit = limit as u64;
+        let address = serve_app(cfg).await;
+
+        let make_padded_init = |total_len: usize| {
+            let prefix = r#"{"type":"connection_init","payload":""#;
+            let suffix = r#""}"#;
+            let pad = total_len - prefix.len() - suffix.len();
+            format!("{prefix}{}{suffix}", " ".repeat(pad))
+        };
+
+        // Exact limit succeeds.
+        let mut ok_socket = connect_ws(address, "graphql-transport-ws").await;
+        ok_socket
+            .send(tungstenite::Message::Text(make_padded_init(limit).into()))
+            .await
+            .expect("at-limit message can be sent");
+        let ack = timeout(WS_REPLY_TIMEOUT, ok_socket.next())
+            .await
+            .expect("server replies in time")
+            .expect("connection stays open")
+            .expect("reply is valid");
+        assert_eq!(
+            ack,
+            tungstenite::Message::Text(r#"{"type":"connection_ack"}"#.into())
+        );
+
+        // One byte over the limit is rejected.
+        let mut over_socket = connect_ws(address, "graphql-transport-ws").await;
+        let _ = over_socket
+            .send(tungstenite::Message::Text(
+                make_padded_init(limit + 1).into(),
+            ))
+            .await;
+        let reply = timeout(WS_REPLY_TIMEOUT, over_socket.next())
+            .await
+            .expect("server closes in time");
+        assert!(
+            !matches!(reply, Some(Ok(tungstenite::Message::Text(_)))),
+            "oversized WebSocket message must not succeed: {reply:?}"
+        );
+
+        // Compressed payload whose wire length fits within the limit but whose inflated size
+        // exceeds it is also rejected.
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(make_padded_init(limit + 1).as_bytes())
+            .expect("payload compresses");
+        let compressed = encoder.finish().expect("compression finishes");
+        assert!(compressed.len() <= limit);
+
+        let mut deflate_socket = connect_ws(address, "graphql-transport-ws+deflate").await;
+        let _ = deflate_socket
+            .send(tungstenite::Message::Binary(compressed.into()))
+            .await;
+        let reply = timeout(WS_REPLY_TIMEOUT, deflate_socket.next())
+            .await
+            .expect("server closes in time");
+        assert!(
+            !matches!(reply, Some(Ok(tungstenite::Message::Text(_)))),
+            "oversized inflated WebSocket message must not succeed: {reply:?}"
+        );
+
+        assert_ws_connection_ack(address).await;
     }
 }
