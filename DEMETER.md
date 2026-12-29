@@ -65,6 +65,18 @@ This branch tracks the upstream release tag **`v4.4.200-rc.1`** of
   runtime modules. The BABE code it brings is kept as it is, though no runtime
   supported here reaches it. Drop this change once an upstream tag has the
   commit.
+- **Indexed transaction identifier lookups**, upstream pull request
+  [#1779](https://github.com/midnightntwrk/midnight-indexer/pull/1779) (commit
+  `6b8a4dd6`, cherry-picked with its original author). Replaces the correlated
+  `EXISTS` in SQLite's `get_transactions_by_identifier` with
+  `transactions.id IN (SELECT transaction_id FROM transaction_identifiers WHERE identifier = $1)`
+  so lookups use `transaction_identifiers_identifier_idx` instead of scanning
+  `transactions`. A follow-up commit updates SQLite's
+  `get_contract_action_by_address_and_transaction_identifier` with a
+  `CROSS JOIN` from `transaction_identifiers` so it starts from
+  `transaction_identifiers_identifier_idx` instead of scanning every action for
+  a contract address. Drop the upstream commit once an upstream tag includes it,
+  and drop the follow-up once upstream fixes the sibling query as well.
 - **Workflows.** Upstream's workflows are removed: they target upstream's
   registries and runners. `.github/workflows/fork-image.yaml` builds
   `indexer-standalone` for linux/amd64 and linux/arm64 and, on a push to this

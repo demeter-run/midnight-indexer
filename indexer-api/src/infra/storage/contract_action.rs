@@ -394,6 +394,9 @@ impl ContractActionStorage for Storage {
         "};
 
         #[cfg(feature = "standalone")]
+        // CROSS JOIN fixes the join order so SQLite starts from
+        // transaction_identifiers_identifier_idx instead of scanning every action for the address
+        // to satisfy ORDER BY ... LIMIT 1.
         let query = indoc! {"
             SELECT
                 contract_actions.id,
@@ -402,15 +405,12 @@ impl ContractActionStorage for Storage {
                 attributes,
                 zswap_state_key,
                 contract_actions.transaction_id
-            FROM contract_actions
+            FROM transaction_identifiers
+            CROSS JOIN contract_actions
             INNER JOIN regular_transactions ON regular_transactions.id = contract_actions.transaction_id
-            WHERE address = $1
-            AND EXISTS (
-                SELECT 1
-                FROM transaction_identifiers
-                WHERE transaction_identifiers.transaction_id = regular_transactions.id
-                AND transaction_identifiers.identifier = $2
-            )
+            WHERE transaction_identifiers.identifier = $2
+            AND contract_actions.transaction_id = transaction_identifiers.transaction_id
+            AND contract_actions.address = $1
             ORDER BY contract_actions.id DESC
             LIMIT 1
         "};
@@ -710,7 +710,10 @@ mod tests {
             pool::sqlite::{self, SqlitePool},
         },
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     static TRANSACTION_SEED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1120,5 +1123,186 @@ mod tests {
                 .expect("block reference by height")
                 .is_none()
         );
+    }
+
+    async fn insert_regular_transaction(pool: &SqlitePool, transaction_id: i64) {
+        sqlx::query(indoc! {"
+            INSERT INTO regular_transactions (
+                id,
+                transaction_result,
+                zswap_merkle_tree_root,
+                zswap_start_index,
+                zswap_end_index,
+                dust_commitment_start_index,
+                dust_commitment_end_index,
+                dust_generation_start_index,
+                dust_generation_end_index
+            )
+            VALUES ($1, '\"Success\"', X'', 0, 0, 0, 0, 0, 0)
+        "})
+        .bind(transaction_id)
+        .execute(&**pool)
+        .await
+        .expect("insert regular transaction");
+    }
+
+    async fn insert_transaction_identifier(
+        pool: &SqlitePool,
+        transaction_id: i64,
+        identifier: &[u8],
+    ) {
+        sqlx::query(indoc! {"
+            INSERT INTO transaction_identifiers (transaction_id, identifier)
+            VALUES ($1, $2)
+        "})
+        .bind(transaction_id)
+        .bind(identifier)
+        .execute(&**pool)
+        .await
+        .expect("insert transaction identifier");
+    }
+
+    #[tokio::test]
+    async fn contract_action_by_address_and_transaction_identifier_returns_latest_matching_action()
+    {
+        let (_dir, pool, storage) = storage().await;
+        let block_1 = insert_block(&pool, 1, 2_001_000).await;
+        let tx_1 = insert_transaction(&pool, block_1).await;
+        let tx_2 = insert_transaction(&pool, block_1).await;
+        let tx_3 = insert_transaction(&pool, block_1).await;
+        for tx in [tx_1, tx_2, tx_3] {
+            insert_regular_transaction(&pool, tx).await;
+        }
+
+        let addr_a: SerializedContractAddress = vec![0xaa; 32].into();
+        let addr_b: SerializedContractAddress = vec![0xbb; 32].into();
+        let addr_c: SerializedContractAddress = vec![0xcc; 32].into();
+        let id_x: SerializedTransactionIdentifier = vec![1; 32].into();
+        let id_unknown: SerializedTransactionIdentifier = vec![2; 32].into();
+
+        insert_contract_action(&pool, tx_1, addr_a.as_ref(), None).await;
+        insert_contract_action(&pool, tx_1, addr_a.as_ref(), None).await;
+        let a3 = insert_contract_action(&pool, tx_2, addr_a.as_ref(), None).await as u64;
+        insert_contract_action(&pool, tx_2, addr_b.as_ref(), None).await;
+        let a5 = insert_contract_action(&pool, tx_3, addr_b.as_ref(), None).await as u64;
+
+        // Duplicate mapping on tx_1; tx_3 only has an action for addr_b.
+        insert_transaction_identifier(&pool, tx_1, id_x.as_ref()).await;
+        insert_transaction_identifier(&pool, tx_1, id_x.as_ref()).await;
+        insert_transaction_identifier(&pool, tx_2, id_x.as_ref()).await;
+        insert_transaction_identifier(&pool, tx_3, id_x.as_ref()).await;
+
+        let found_a = storage
+            .get_contract_action_by_address_and_transaction_identifier(&addr_a, &id_x)
+            .await
+            .expect("lookup addr_a")
+            .expect("matching action for addr_a");
+        assert_eq!(found_a.id, a3);
+        assert_eq!(found_a.transaction_id, tx_2 as u64);
+
+        let found_b = storage
+            .get_contract_action_by_address_and_transaction_identifier(&addr_b, &id_x)
+            .await
+            .expect("lookup addr_b")
+            .expect("matching action for addr_b");
+        assert_eq!(found_b.id, a5);
+        assert_eq!(found_b.transaction_id, tx_3 as u64);
+
+        assert!(
+            storage
+                .get_contract_action_by_address_and_transaction_identifier(&addr_a, &id_unknown)
+                .await
+                .expect("lookup unknown identifier")
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_contract_action_by_address_and_transaction_identifier(&addr_c, &id_x)
+                .await
+                .expect("lookup addr_c")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn contract_action_by_address_and_transaction_identifier_does_not_scan_address_actions() {
+        // One connection keeps the in-memory database and progress handler on the same handle.
+        let pool = SqlitePool::new(sqlite::Config {
+            max_connections: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("create pool");
+        migrations::sqlite::run(&pool)
+            .await
+            .expect("run migrations");
+
+        sqlx::raw_sql(indoc! {"
+            INSERT INTO blocks (
+                id, hash, height, protocol_version, parent_hash, timestamp,
+                zswap_merkle_tree_root, ledger_parameters, ledger_state_key
+            ) VALUES (1, zeroblob(32), 1, 2001000, zeroblob(32), 0, X'', X'', X'');
+
+            WITH RECURSIVE ids(id) AS (
+                SELECT 1
+                UNION ALL
+                SELECT id + 1 FROM ids WHERE id < 10000
+            )
+            INSERT INTO transactions (id, block_id, variant, hash, protocol_version, raw)
+            SELECT id, 1, 'Regular', zeroblob(32), 2001000, X'' FROM ids;
+
+            INSERT INTO regular_transactions (
+                id, transaction_result, zswap_merkle_tree_root,
+                zswap_start_index, zswap_end_index,
+                dust_commitment_start_index, dust_commitment_end_index,
+                dust_generation_start_index, dust_generation_end_index
+            ) SELECT id, '\"Success\"', X'', 0, 0, 0, 0, 0, 0 FROM transactions;
+
+            INSERT INTO transaction_identifiers (transaction_id, identifier)
+            SELECT id, zeroblob(24) || CAST(printf('%08x', id) AS BLOB) FROM transactions;
+
+            INSERT INTO contract_actions (
+                transaction_id, variant, address, attributes, state_key, zswap_state_key
+            )
+            SELECT id, 'Deploy', X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '\"Deploy\"', NULL, NULL
+            FROM transactions;
+        "})
+        .execute(&*pool)
+        .await
+        .expect("seed database");
+
+        let target_id: SerializedTransactionIdentifier = vec![1_u8; 32].into();
+        insert_transaction_identifier(&pool, 2, target_id.as_ref()).await;
+
+        let storage = Storage::new(ChaCha20Poly1305::new(&[0; 32].into()), pool);
+        let address: SerializedContractAddress = vec![0xaa; 32].into();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        let mut connection = storage.pool.acquire().await.expect("acquire connection");
+        connection
+            .lock_handle()
+            .await
+            .expect("lock handle")
+            .set_progress_handler(1000, move || {
+                counter.fetch_add(1000, Ordering::Relaxed);
+                true
+            });
+        drop(connection);
+
+        let unknown_id: SerializedTransactionIdentifier = vec![2_u8; 32].into();
+        for (identifier, expected_tx) in [(&target_id, Some(2_u64)), (&unknown_id, None)] {
+            steps.store(0, Ordering::Relaxed);
+            let action = storage
+                .get_contract_action_by_address_and_transaction_identifier(&address, identifier)
+                .await
+                .expect("lookup contract action");
+            assert_eq!(action.map(|action| action.transaction_id), expected_tx);
+
+            let executed = steps.load(Ordering::Relaxed);
+            assert!(
+                executed < 10_000,
+                "contract action lookup scanned address actions ({executed} VM steps)"
+            );
+        }
     }
 }
