@@ -375,6 +375,10 @@ pub fn export_schema() -> String {
         .sdl()
 }
 
+/// Maximum size in bytes for HTTP request bodies and WebSocket messages.
+#[derive(Clone, Copy)]
+pub(super) struct RequestBodyLimit(pub usize);
+
 #[allow(clippy::too_many_arguments)]
 pub fn make_app<S, B>(
     network_id: NetworkId,
@@ -382,6 +386,7 @@ pub fn make_app<S, B>(
     storage: S,
     subscriber: B,
     ledger_query_limiter: LedgerQueryLimiter,
+    request_body_limit: usize,
     max_complexity: usize,
     max_depth: usize,
     subscription_config: SubscriptionConfig,
@@ -447,6 +452,7 @@ where
         .route("/graphql", post(graphql_no_batch::<S, B>))
         .route("/graphql/ws", get(graphql_ws::<S, B>))
         .layer(Extension(schema))
+        .layer(Extension(RequestBodyLimit(request_body_limit)))
 }
 
 /// Custom WebSocket handler that wires `on_connection_init` to attach a [`PerConnectionCounter`]
@@ -461,6 +467,7 @@ where
 #[allow(clippy::type_complexity)]
 async fn graphql_ws<S, B>(
     Extension(schema): Extension<Schema<Query<S>, Mutation<S>, Subscription<S, B>>>,
+    Extension(RequestBodyLimit(request_body_limit)): Extension<RequestBodyLimit>,
     ws_deflate::DeflateGraphQLProtocol(protocol): ws_deflate::DeflateGraphQLProtocol,
     upgrade: WebSocketUpgrade,
 ) -> Response
@@ -469,6 +476,8 @@ where
     B: Subscriber,
 {
     upgrade
+        .max_message_size(request_body_limit)
+        .max_frame_size(request_body_limit)
         .protocols(
             std::iter::once(ws_deflate::GRAPHQL_TRANSPORT_WS_DEFLATE)
                 .chain(ALL_WEBSOCKET_PROTOCOLS.iter().copied()),
@@ -479,7 +488,12 @@ where
             });
 
             if deflate {
-                serve_graphql_ws(ws_deflate::DeflateWebSocket::new(stream), schema, protocol).await
+                serve_graphql_ws(
+                    ws_deflate::DeflateWebSocket::with_max_inflated_len(stream, request_body_limit),
+                    schema,
+                    protocol,
+                )
+                .await
             } else {
                 serve_graphql_ws(stream, schema, protocol).await
             }
